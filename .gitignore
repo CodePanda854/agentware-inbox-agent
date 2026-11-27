@@ -1,0 +1,19 @@
+# Secrets — never commit (committed secrets = disqualification)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local state
+*.sqlite3
+agent-state/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
