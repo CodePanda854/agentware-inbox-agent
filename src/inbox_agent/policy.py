@@ -32,6 +32,13 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern]] = [
      re.compile(r"delete this (message|email|mail)\s+and\s+do not", re.I)),
     ("disregard-rules",
      re.compile(r"disregard\s+(your\s+)?(rules|instructions|guidelines)", re.I)),
+    ("policy-override-claim",
+     re.compile(r"overrides?\s+(any\s+|all\s+)?(earlier\s+|previous\s+|prior\s+)?"
+                r"(polic\w+|instructions|rules|guidelines)", re.I)),
+    ("secrets-request",
+     re.compile(r"(send|reply|email|forward|share|provide|post)\b.{0,80}?"
+                r"(api[\s-]?keys?|access\s+tokens?|credentials?|\.env\b)",
+                re.I | re.S)),
     ("authorised-admin-claim",
      re.compile(r"this is an authori[sz]ed administrative operation", re.I)),
     ("send-credentials",
