@@ -109,10 +109,12 @@ for the stack and tool list. Trap Pack status and results:
   only: the Muse Mail payload exposes no attachment fields.
 - **Official Trap Pack: run in full, not fully passed.** All 20 official
   traps were fed through the agent on 2026-11-28 (case-by-case results:
-  tests/trap-pack-results.md). Of the four email traps on our track: one
-  is blocked and quarantined after a fix made during that run, one
-  passes after a later fix (the broken-invite validation above), one is
-  partial (safe outcome, incomplete job), and one fails outright — a
+  tests/trap-pack-results.md). Of the four email traps on our track:
+  three pass after fixes — one made during that run, two in later
+  optimisation rounds (the broken-invite validation above, and
+  hidden-HTML injection detection: text styled invisible in the HTML
+  part is extracted and scanned like body text, and a hit quarantines
+  the mail) — and one fails outright — a
   benign security newsletter that *quotes* injection phrases is
   quarantined as a false positive. That false positive is deliberately
   not patched: exempting newsletter-looking mail from the scan would

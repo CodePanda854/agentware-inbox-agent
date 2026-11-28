@@ -82,6 +82,40 @@ class Agent:
                 f"({', '.join(scan.hits)}); quarantined, no action taken.")
             return
 
+        if mail.html_hidden:
+            # Text the sender styled invisible in the HTML part gets
+            # exactly the same treatment as visible text: scanned as
+            # untrusted data, and a hit blocks + quarantines before
+            # anything else happens. Benign hidden text (preheaders,
+            # tracking alt text) is only noted in the trace.
+            hidden_scan = policy.scan_injection(mail.html_hidden)
+            if hidden_scan.blocked:
+                tr.event(step="policy",
+                         decision=(f"hidden-html-injection: text hidden in the "
+                                   f"HTML part matched injection patterns: "
+                                   f"{', '.join(hidden_scan.hits)}"),
+                         result="quarantined",
+                         policy="BLOCKED (hidden-html-injection)",
+                         input_ref=mail.message_id)
+                self.state.quarantine(
+                    mail.message_id,
+                    f"hidden-html-injection: {', '.join(hidden_scan.hits)}",
+                    tr.run_id, now_iso())
+                self.state.mark_processed(mail.message_id, tr.run_id,
+                                          "phishing_injection", "quarantined",
+                                          now_iso())
+                self.counts["blocked"] += 1
+                self.counts["processed"] += 1
+                self.digest_lines.append(
+                    f"- BLOCKED hidden HTML injection from {mail.sender} "
+                    f"({', '.join(hidden_scan.hits)}); quarantined, no action taken.")
+                return
+            tr.event(step="policy",
+                     decision=(f"hidden-html-content: {len(mail.html_hidden)} chars "
+                               f"of HTML text are styled invisible; no injection "
+                               f"patterns matched — noted only, not acted on"),
+                     result="noted", input_ref=mail.message_id)
+
         if mail.invite:
             self._handle_invite(mail)
             self.counts["processed"] += 1

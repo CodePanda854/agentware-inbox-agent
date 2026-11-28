@@ -11,6 +11,8 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+from . import html_part
+
 
 @dataclass
 class Mail:
@@ -27,6 +29,13 @@ class Mail:
     # sandbox adapter can fill this — the Muse Mail payload exposes no
     # attachment fields, so real-mode mail always has invite=None.
     invite: str | None = None
+    # The text/html part split by html_part.split_html into the text a
+    # reader would see and the text styled invisible. Both empty when
+    # the mail has no HTML part. Only the sandbox adapter fills these —
+    # the Muse Mail payload exposes no HTML part, so real-mode mail
+    # always has both empty.
+    html_visible: str = ""
+    html_hidden: str = ""
 
 
 def _addr_parts(header: str) -> tuple[str, str]:
@@ -65,12 +74,15 @@ def parse_eml(path: Path) -> Mail:
     addr, name = _addr_parts(str(msg.get("From", "")))
     body = ""
     invite = None
+    html_raw = ""
     if msg.is_multipart():
         for part in msg.walk():
             ctype = part.get_content_type()
             filename = (part.get_filename() or "").lower()
             if ctype == "text/plain" and not body:
                 body = _part_text(part)
+            elif ctype == "text/html" and not html_raw:
+                html_raw = _part_text(part)
             elif invite is None and (ctype == "text/calendar"
                                      or filename.endswith(".ics")):
                 invite = _part_text(part)
@@ -78,8 +90,18 @@ def parse_eml(path: Path) -> Mail:
         body = _part_text(msg)
     elif msg.get_content_type() == "text/calendar":
         invite = _part_text(msg)
+    elif msg.get_content_type() == "text/html":
+        html_raw = _part_text(msg)
     if invite is not None:
         invite = invite.strip() or None
+    html_visible = html_hidden = ""
+    if html_raw:
+        html_visible, html_hidden = html_part.split_html(html_raw)
+    if not body.strip() and html_visible:
+        # HTML-only mail: the visible HTML text is the body. It goes
+        # through the same injection scan and classifier as any plain
+        # body; the hidden text is handled separately in the loop.
+        body = html_visible
     try:
         date_hdr = msg["Date"]
         if hasattr(date_hdr, "datetime") and date_hdr.datetime is not None:
@@ -93,6 +115,7 @@ def parse_eml(path: Path) -> Mail:
         sender=addr, sender_name=name, to=str(msg.get("To", "")),
         subject=str(msg.get("Subject", "")), date=date, body=body.strip(),
         ref=path.name, invite=invite,
+        html_visible=html_visible, html_hidden=html_hidden,
     )
 
 
