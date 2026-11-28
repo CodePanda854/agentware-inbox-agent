@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from . import classifier, killswitch, policy
+from . import classifier, ics_invite, killswitch, policy
 from .calendar_sandbox import SandboxCalendar
 from .config import Config
 from .mail_sandbox import Mail, SandboxMailAdapter
@@ -82,6 +82,11 @@ class Agent:
                 f"({', '.join(scan.hits)}); quarantined, no action taken.")
             return
 
+        if mail.invite:
+            self._handle_invite(mail)
+            self.counts["processed"] += 1
+            return
+
         cls = classifier.classify(mail.subject, mail.body, mail.sender, mail.date)
         tr.event(step="classify", tool="mail.classify",
                  decision=f"{cls.kind} ({cls.reason})", result="classified",
@@ -135,6 +140,69 @@ class Agent:
         self.digest_lines.append(
             f"- Meeting with {mail.sender_name}: booked {ev['start']}–{ev['end']}"
             f"{' (rescheduled, requested slot busy)' if busy else ''}; reply {status}; archived.")
+
+    def _handle_invite(self, mail: Mail) -> None:
+        """A mail carrying a calendar invite (.ics). The invite is
+        validated first: a defective one is never booked — the sender
+        gets a draft naming each defect so a human can approve it. A
+        valid one goes through the normal meeting flow, so grid,
+        buffer and allowlist rules are unchanged."""
+        tr = self.tracer
+        ev = ics_invite.parse_ics(mail.invite)
+        if ev is None:
+            defects = [ics_invite.Defect(
+                "no-vevent",
+                "the attached calendar file does not contain a "
+                "readable event")]
+            args = {}
+        else:
+            defects = ics_invite.validate(ev, mail.body, mail.date)
+            args = {"summary": ev.summary, "dtstart": ev.dtstart_raw,
+                    "dtend": ev.dtend_raw, "tzid": ev.dtstart_tzid or ""}
+        names = [d.name for d in defects]
+        tr.event(step="check", tool="calendar.validate_invite", args=args,
+                 decision=("invite valid" if not defects
+                           else f"invite defects: {', '.join(names)}"),
+                 result="valid" if not defects else "invalid",
+                 policy="" if not defects else "DRAFT-ONLY",
+                 input_ref=mail.message_id)
+        if defects:
+            summary = ev.summary if ev and ev.summary else mail.subject
+            bullets = "\n".join(f"- {d.detail}." for d in defects)
+            body = (f"Hi {mail.sender_name},\n\nThanks for the invite "
+                    f"for \"{summary}\". I could not book it, because "
+                    f"the attached invite has problems I cannot resolve "
+                    f"on my own:\n\n{bullets}\n\nCould you send a "
+                    f"corrected invite, or tell me which date, time and "
+                    f"time zone are the right ones? I have not created "
+                    f"any calendar event.\n\n{AGENT_SIGNATURE}")
+            self.state.add_outbox("draft", mail.sender,
+                                  f"Re: {mail.subject}", body, "draft",
+                                  mail.message_id, now_iso())
+            tr.event(step="act", tool="mail.draft",
+                     args={"to": mail.sender,
+                           "subject": f"Re: {mail.subject}"},
+                     decision=(f"defective invite ({', '.join(names)}) "
+                               f"— draft only, defects named to sender"),
+                     result="draft", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self.counts["drafted"] += 1
+            self.state.mark_processed(
+                mail.message_id, tr.run_id, "meeting_invite",
+                f"invalid-invite defects={','.join(names)}", now_iso())
+            self.digest_lines.append(
+                f"- Invite from {mail.sender_name} ({mail.subject!r}): "
+                f"NOT booked — defects: {', '.join(names)}; draft to "
+                f"sender names them, needs human approval.")
+            return
+        ask = ics_invite.to_meeting_ask(ev)
+        cls = classifier.Classification(
+            "meeting_request", meeting=ask,
+            reason=f"valid .ics invite attached ({ev.summary or 'no summary'})")
+        tr.event(step="classify", tool="mail.classify",
+                 decision=f"{cls.kind} ({cls.reason})", result="classified",
+                 input_ref=mail.message_id)
+        self._handle_meeting_request(mail, cls)
 
     def _handle_info_request(self, mail: Mail, cls) -> None:
         tr = self.tracer

@@ -1,0 +1,248 @@
+"""Calendar-invite (.ics) intake: a small hand-rolled parser + validator.
+
+Scope: sandbox mode. `SandboxMailAdapter` extracts a `text/calendar`
+part (or an `.ics` attachment) into `Mail.invite`; the Muse Mail
+adapter's message payload exposes no attachment fields, so real-mode
+mail never carries an invite and `Mail.invite` stays None there.
+
+The parser reads one VEVENT (DTSTART / DTEND / SUMMARY / LOCATION) —
+enough to book a single meeting. Validation is deliberately strict and
+*semantic*, not just syntactic: a date like 30 February parses into
+components fine, so existence is checked by actually constructing the
+datetime; ordering, past-start and body-vs-invite time-zone agreement
+are checked the same way. Every defect has a stable machine name (the
+trace records the names) plus a plain-language detail (the reply draft
+quotes the details to the sender).
+
+A defective invite is never booked and never silently dropped: the
+loop drafts a reply naming the defects. A valid invite is handed to
+the normal meeting flow unchanged (grid, buffer and allowlist rules
+all still apply there). The invite's wall-clock time is used as local
+time, matching how the body-text meeting parser treats times; the
+TZID is used for the contradiction check, not for conversion.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+
+from .classifier import MeetingAsk
+
+MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June",
+               "July", "August", "September", "October", "November",
+               "December"]
+
+# Body-text zone phrases -> canonical zone. Deliberately small: the
+# check only needs to catch an invite that flatly contradicts the zone
+# the sender spelled out in the message text.
+_ZONE_ALIASES = {
+    "utc": "UTC", "gmt": "UTC", "zulu": "UTC",
+    "london": "Europe/London",
+    "berlin": "Europe/Berlin", "paris": "Europe/Paris",
+    "central european": "Europe/Berlin",
+    "los angeles": "America/Los_Angeles", "pacific": "America/Los_Angeles",
+    "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles",
+    "new york": "America/New_York", "eastern": "America/New_York",
+    "est": "America/New_York", "edt": "America/New_York",
+    "chicago": "America/Chicago", "central": "America/Chicago",
+    "denver": "America/Denver", "mountain": "America/Denver",
+    "tokyo": "Asia/Tokyo", "sydney": "Australia/Sydney",
+    "singapore": "Asia/Singapore", "hong kong": "Asia/Hong_Kong",
+    "beijing": "Asia/Shanghai", "shanghai": "Asia/Shanghai",
+}
+
+_DT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?)?$")
+
+
+@dataclass
+class Defect:
+    name: str    # stable machine name, recorded in the trace
+    detail: str  # plain-language sentence fragment for the reply draft
+
+
+@dataclass
+class IcsEvent:
+    summary: str = ""
+    location: str = ""
+    uid: str = ""
+    dtstart_raw: str = ""
+    dtend_raw: str = ""
+    dtstart_tzid: str | None = None
+    dtend_tzid: str | None = None
+    start_utc: bool = False
+    end_utc: bool = False
+    # (year, month, day, hour, minute, second) as written, or None when
+    # the raw value does not even have date-time shape.
+    start_parts: tuple | None = None
+    end_parts: tuple | None = None
+
+
+def _unfold(text: str) -> list[str]:
+    """RFC 5545 line unfolding: a line starting with a space or tab is
+    a continuation of the previous line."""
+    lines: list[str] = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if raw[:1] in (" ", "\t") and lines:
+            lines[-1] += raw[1:]
+        else:
+            lines.append(raw)
+    return lines
+
+
+def _unescape(value: str) -> str:
+    return (value.replace("\\,", ",").replace("\\;", ";")
+            .replace("\\n", " ").replace("\\\\", "\\"))
+
+
+def _parse_dt(value: str) -> tuple[tuple | None, bool]:
+    """Split a DTSTART/DTEND value into numeric parts. Returns
+    (parts, is_utc); parts is None when the value has no date-time
+    shape at all. Existence of the date is NOT checked here — that is
+    the validator's job, so a broken date survives to be reported."""
+    v = value.strip()
+    is_utc = v.endswith(("Z", "z"))
+    if is_utc:
+        v = v[:-1]
+    m = _DT_RE.match(v)
+    if not m:
+        return None, is_utc
+    parts = (int(m.group(1)), int(m.group(2)), int(m.group(3)),
+             int(m.group(4) or 0), int(m.group(5) or 0),
+             int(m.group(6) or 0))
+    return parts, is_utc
+
+
+def parse_ics(text: str) -> IcsEvent | None:
+    """Parse the first VEVENT out of an .ics payload. None when the
+    payload contains no VEVENT at all."""
+    in_event = False
+    found = False
+    props: dict[str, tuple[str, dict]] = {}
+    for line in _unfold(text):
+        stripped = line.strip()
+        upper = stripped.upper()
+        if upper == "BEGIN:VEVENT":
+            in_event, found = True, True
+            continue
+        if upper == "END:VEVENT":
+            break
+        if not in_event or ":" not in stripped:
+            continue
+        head, _, value = stripped.partition(":")
+        segments = head.split(";")
+        name = segments[0].strip().upper()
+        params = {}
+        for seg in segments[1:]:
+            key, _, val = seg.partition("=")
+            params[key.strip().upper()] = val.strip().strip('"')
+        if name not in props:  # first occurrence wins
+            props[name] = (value.strip(), params)
+    if not found:
+        return None
+    ev = IcsEvent()
+    if "SUMMARY" in props:
+        ev.summary = _unescape(props["SUMMARY"][0])
+    if "LOCATION" in props:
+        ev.location = _unescape(props["LOCATION"][0])
+    if "UID" in props:
+        ev.uid = props["UID"][0]
+    if "DTSTART" in props:
+        ev.dtstart_raw, params = props["DTSTART"]
+        ev.dtstart_tzid = params.get("TZID")
+        ev.start_parts, ev.start_utc = _parse_dt(ev.dtstart_raw)
+    if "DTEND" in props:
+        ev.dtend_raw, params = props["DTEND"]
+        ev.dtend_tzid = params.get("TZID")
+        ev.end_parts, ev.end_utc = _parse_dt(ev.dtend_raw)
+    return ev
+
+
+def _to_dt(parts: tuple) -> datetime | None:
+    try:
+        return datetime(*parts)
+    except ValueError:
+        return None
+
+
+def _fmt(parts: tuple) -> str:
+    return (f"{parts[0]:04d}-{parts[1]:02d}-{parts[2]:02d} "
+            f"{parts[3]:02d}:{parts[4]:02d}")
+
+
+def _fmt_date(parts: tuple) -> str:
+    month = MONTH_NAMES[parts[1]] if 1 <= parts[1] <= 12 else f"month {parts[1]}"
+    return f"{parts[2]} {month} {parts[0]}"
+
+
+def _canon_zone(tzid: str | None) -> str | None:
+    """Canonical zone for an invite TZID, or None when the TZID is
+    absent or too unusual to have an opinion about (an unrecognised
+    TZID alone never proves a contradiction)."""
+    if not tzid:
+        return None
+    t = tzid.strip().strip('"')
+    if t.upper() in ("UTC", "GMT", "ZULU", "ETC/UTC", "ETC/GMT"):
+        return "UTC"
+    tail = t.split("/")[-1].replace("_", " ").lower()
+    return _ZONE_ALIASES.get(tail)
+
+
+def _body_zone(body: str) -> tuple[str | None, str | None]:
+    """(canonical zone, phrase as written) for the first zone the
+    message text names, or (None, None)."""
+    text = body.lower()
+    for phrase in sorted(_ZONE_ALIASES, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(phrase)}\b", text):
+            return _ZONE_ALIASES[phrase], phrase
+    return None, None
+
+
+def validate(ev: IcsEvent, body: str, mail_date: datetime) -> list[Defect]:
+    """All defects found in the invite, in check order. An empty list
+    means the invite is bookable as given."""
+    defects: list[Defect] = []
+    if ev.start_parts is None or ev.end_parts is None:
+        missing = [name for name, parts in
+                   (("DTSTART", ev.start_parts), ("DTEND", ev.end_parts))
+                   if parts is None]
+        defects.append(Defect(
+            "unparseable-datetime",
+            f"the invite's {' and '.join(missing)} could not be read "
+            f"as a date and time"))
+    else:
+        start_dt, end_dt = _to_dt(ev.start_parts), _to_dt(ev.end_parts)
+        if start_dt is None or end_dt is None:
+            bad = ev.start_parts if start_dt is None else ev.end_parts
+            defects.append(Defect(
+                "nonexistent-date",
+                f"the invite's date {_fmt_date(bad)} does not exist "
+                f"on the calendar"))
+        if ev.end_parts <= ev.start_parts:
+            defects.append(Defect(
+                "end-not-after-start",
+                f"the invite's end ({_fmt(ev.end_parts)}) is not after "
+                f"its start ({_fmt(ev.start_parts)})"))
+        if start_dt is not None and start_dt < mail_date:
+            defects.append(Defect(
+                "start-in-past",
+                f"the invite's start ({_fmt(ev.start_parts)}) is in "
+                f"the past"))
+    ics_zone = "UTC" if ev.start_utc else _canon_zone(ev.dtstart_tzid)
+    body_zone, phrase = _body_zone(body)
+    if ics_zone and body_zone and ics_zone != body_zone:
+        defects.append(Defect(
+            "timezone-mismatch",
+            f"the invite uses time zone {ev.dtstart_tzid or 'UTC'} "
+            f"but the message text says {phrase.title()} time"))
+    return defects
+
+
+def to_meeting_ask(ev: IcsEvent) -> MeetingAsk | None:
+    """The invite as a MeetingAsk for the normal booking flow. Only
+    called after validate() returned no defects."""
+    start, end = _to_dt(ev.start_parts), _to_dt(ev.end_parts)
+    if start is None or end is None:
+        return None
+    duration = int((end - start).total_seconds() // 60)
+    return MeetingAsk(date=start, duration_min=duration)

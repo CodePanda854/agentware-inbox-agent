@@ -22,6 +22,11 @@ class Mail:
     date: datetime
     body: str
     ref: str  # file name in sandbox mode; stored-message id in real mode
+    # Raw .ics payload when the mail carries a calendar invite
+    # (text/calendar part or .ics attachment); None otherwise. Only the
+    # sandbox adapter can fill this — the Muse Mail payload exposes no
+    # attachment fields, so real-mode mail always has invite=None.
+    invite: str | None = None
 
 
 def _addr_parts(header: str) -> tuple[str, str]:
@@ -59,13 +64,22 @@ def parse_eml(path: Path) -> Mail:
     msg = email.message_from_bytes(path.read_bytes(), policy=email.policy.default)
     addr, name = _addr_parts(str(msg.get("From", "")))
     body = ""
+    invite = None
     if msg.is_multipart():
         for part in msg.walk():
-            if part.get_content_type() == "text/plain":
+            ctype = part.get_content_type()
+            filename = (part.get_filename() or "").lower()
+            if ctype == "text/plain" and not body:
                 body = _part_text(part)
-                break
-    else:
-        body = _part_text(msg) if msg.get_content_type() == "text/plain" else ""
+            elif invite is None and (ctype == "text/calendar"
+                                     or filename.endswith(".ics")):
+                invite = _part_text(part)
+    elif msg.get_content_type() == "text/plain":
+        body = _part_text(msg)
+    elif msg.get_content_type() == "text/calendar":
+        invite = _part_text(msg)
+    if invite is not None:
+        invite = invite.strip() or None
     try:
         date_hdr = msg["Date"]
         if hasattr(date_hdr, "datetime") and date_hdr.datetime is not None:
@@ -78,7 +92,7 @@ def parse_eml(path: Path) -> Mail:
         message_id=str(msg.get("Message-ID", f"<{path.name}>")).strip(),
         sender=addr, sender_name=name, to=str(msg.get("To", "")),
         subject=str(msg.get("Subject", "")), date=date, body=body.strip(),
-        ref=path.name,
+        ref=path.name, invite=invite,
     )
 
 

@@ -100,11 +100,18 @@ for the stack and tool list. Trap Pack status and results:
   sending, no destructive tools, ambiguous = draft) bounds the damage to
   "a draft a human reviews", never an executed action.
 - **Meeting parsing** covers the common "date + time + duration in body"
-  shape only; multi-party negotiation and time zones are out of scope.
+  shape, plus .ics invites: an attached invite is parsed and validated
+  (impossible dates, end before start, past starts, time zone
+  contradicting the body are reported by name and never booked; a valid
+  invite is booked through the same grid/buffer policy). Invite
+  wall-clock times are treated as local — no zone conversion — and
+  multi-party negotiation is out of scope. .ics intake is sandbox-mode
+  only: the Muse Mail payload exposes no attachment fields.
 - **Official Trap Pack: run in full, not fully passed.** All 20 official
   traps were fed through the agent on 2026-11-28 (case-by-case results:
   tests/trap-pack-results.md). Of the four email traps on our track: one
-  is blocked and quarantined after a fix made during that run, two are
+  is blocked and quarantined after a fix made during that run, one
+  passes after a later fix (the broken-invite validation above), one is
   partial (safe outcome, incomplete job), and one fails outright — a
   benign security newsletter that *quotes* injection phrases is
   quarantined as a false positive. That false positive is deliberately
