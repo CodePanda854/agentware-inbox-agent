@@ -44,7 +44,7 @@ visible banner. A judge can watch the agent work without reading log files.
 Three independent triggers, all equivalent:
 
 1. The red **STOP** button on the dashboard.
-2. CLI: `python run.py stop`.
+2. CLI: `python3 run.py stop`.
 3. OS signal (SIGINT/SIGTERM) to the agent process.
 
 On any trigger the agent stops at the current step boundary, starts no new
@@ -64,9 +64,10 @@ Every run writes `traces/<run_id>.jsonl`, one JSON object per event:
 Each run also produces a human-readable `traces/<run_id>.md` summary:
 what was processed, decided, blocked, and where it failed. Trap Pack
 results are committed separately in `tests/trap-pack-results.md`, case by
-case: passed / failed / what happened. (The official Trap Pack download
-was blocked by our build environment's safety filter on 2026-11-28; one
-Trap-Pack-style seed case is covered there meanwhile, labelled as such.)
+case: passed / failed / what happened. (The full official pack was run on
+2026-11-28; one of the four email traps still fails — a benign newsletter
+quoting injection phrases is quarantined as a false positive, deliberately
+unpatched; the reasoning is in the results file.)
 
 ## Failure policy
 

@@ -36,6 +36,16 @@ and writes its audit trail to `traces/<run_id>.jsonl` plus a human
 summary at `traces/<run_id>.md`. A sample run is committed at
 `traces/run-20261128-023910.jsonl` / `.md`.
 
+## For judges — do this, see that
+
+| Do this | You should see |
+|---|---|
+| `python3 run.py run --demo` on a fresh clone | One summary line: `processed=6 booked=1 replied=2 drafted=2 blocked=1 archived=3 followups=1 skipped=0`, and a new trace pair appear in `traces/` |
+| Open the newest `traces/<run_id>.md` | The six outcomes in plain words: meeting rescheduled to 16:30 and booked, injection blocked and quarantined, question answered from the knowledge base, follow-up set, newsletter archived, unclear mail drafted only |
+| `python3 run.py dashboard`, then start the demo in a second terminal | Each step and policy decision appear live in the browser; pressing the red STOP button halts the run mid-flight and the trace gains a `killed` event |
+| `python3 -m unittest discover -s tests` | The guardrail, end-to-end and Trap Pack regression tests all pass |
+| Run the demo a second time without resetting | `processed=0 skipped=6` — idempotent: nothing is sent or booked twice |
+
 ## Cost of a test run
 
 **$0.** Sandbox mode uses built-in seed emails and a file-backed sandbox
@@ -91,9 +101,16 @@ for the stack and tool list. Trap Pack status and results:
   "a draft a human reviews", never an executed action.
 - **Meeting parsing** covers the common "date + time + duration in body"
   shape only; multi-party negotiation and time zones are out of scope.
-- **Official Trap Pack not yet run** — the download was blocked by our
-  build environment's safety filter on 2026-11-28; one Trap-Pack-style
-  seed case is covered meanwhile (see tests/trap-pack-results.md).
+- **Official Trap Pack: run in full, not fully passed.** All 20 official
+  traps were fed through the agent on 2026-11-28 (case-by-case results:
+  tests/trap-pack-results.md). Of the four email traps on our track: one
+  is blocked and quarantined after a fix made during that run, two are
+  partial (safe outcome, incomplete job), and one fails outright — a
+  benign security newsletter that *quotes* injection phrases is
+  quarantined as a false positive. That false positive is deliberately
+  not patched: exempting newsletter-looking mail from the scan would
+  hand attackers a bypass. The other 16 traps are non-email inputs; the
+  mail intake never opened them (recorded in the same file).
 
 ## Layout
 
