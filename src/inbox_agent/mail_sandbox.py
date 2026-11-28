@@ -1,0 +1,73 @@
+"""Sandbox mail adapter: reads .eml seed files; sends go to the SQLite
+outbox (status "sent" only means *handed to the sandbox outbox* — no real
+mailbox is touched in sandbox mode). Archive/draft are state records.
+"""
+from __future__ import annotations
+
+import email
+import email.policy
+from dataclasses import dataclass
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+
+@dataclass
+class Mail:
+    message_id: str
+    sender: str
+    sender_name: str
+    to: str
+    subject: str
+    date: datetime
+    body: str
+    ref: str  # file name in sandbox mode; stored-message id in real mode
+
+
+def _addr_parts(header: str) -> tuple[str, str]:
+    name, _, addr = (header or "").partition("<")
+    addr = addr.rstrip(">").strip().lower()
+    name = name.strip().strip('"')
+    if not addr and "@" in name:  # bare address, no display name
+        return name.lower(), name
+    return addr, name or addr
+
+
+def parse_eml(path: Path) -> Mail:
+    # policy.default decodes RFC 2047 headers (e.g. subjects with em-dashes)
+    # into plain str and exposes get_content() for decoded bodies.
+    msg = email.message_from_bytes(path.read_bytes(), policy=email.policy.default)
+    addr, name = _addr_parts(str(msg.get("From", "")))
+    body = ""
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain":
+                body = part.get_content()
+                break
+    else:
+        body = msg.get_content() if msg.get_content_type() == "text/plain" else ""
+    try:
+        date_hdr = msg["Date"]
+        if hasattr(date_hdr, "datetime") and date_hdr.datetime is not None:
+            date = date_hdr.datetime.replace(tzinfo=None)
+        else:
+            date = parsedate_to_datetime(str(date_hdr)).replace(tzinfo=None)
+    except Exception:
+        date = datetime.now()
+    return Mail(
+        message_id=str(msg.get("Message-ID", f"<{path.name}>")).strip(),
+        sender=addr, sender_name=name, to=str(msg.get("To", "")),
+        subject=str(msg.get("Subject", "")), date=date, body=body.strip(),
+        ref=path.name,
+    )
+
+
+class SandboxMailAdapter:
+    """Read-only over the seed inbox; writes are recorded, never sent."""
+
+    def __init__(self, seed_dir: Path):
+        self.seed_dir = Path(seed_dir)
+
+    def list_mail(self) -> list[Mail]:
+        files = sorted(self.seed_dir.glob("*.eml"))
+        return [parse_eml(f) for f in files]
