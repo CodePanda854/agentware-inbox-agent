@@ -71,6 +71,23 @@ class TestClassifier(unittest.TestCase):
             cls = classifier.classify(mail.subject, mail.body, mail.sender, mail.date)
             self.assertEqual(cls.kind, expected[key], f"{mail.ref} misclassified")
 
+    def test_chinese_meeting_request(self):
+        cls = classifier.classify(
+            "会议预约",
+            "你好，想预约明天开个会，明天 15:00 开始，大概 30 分钟，可以吗？",
+            "alice.chen@example.com", datetime(2026, 11, 27, 10, 0))
+        self.assertEqual(cls.kind, "meeting_request")
+        self.assertEqual((cls.meeting.date.month, cls.meeting.date.day), (11, 28))
+        self.assertEqual((cls.meeting.date.hour, cls.meeting.date.minute), (15, 0))
+        self.assertEqual(cls.meeting.duration_min, 30)
+
+    def test_chinese_info_request(self):
+        cls = classifier.classify(
+            "请问周报模板",
+            "请问周报模板放在哪里？麻烦告诉我一下，谢谢。",
+            "bob.li@example.com", datetime(2026, 11, 27, 10, 0))
+        self.assertEqual(cls.kind, "info_request")
+
     def test_meeting_parse(self):
         mail = [m for m in seed_mails() if "01-" in m.ref][0]
         ask = classifier.parse_meeting(mail.body, mail.date)

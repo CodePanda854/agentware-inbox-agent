@@ -23,7 +23,9 @@ VAGUE_MARKERS = [
     "the thing", "the usual way", "like last time", "you know the one",
     "handle it", "sort out",
 ]
-MEETING_WORDS = ["meet", "sync", "call", "schedule", "book a", "catch up"]
+MEETING_WORDS = ["meet", "sync", "call", "schedule", "book a", "catch up",
+                 "会议", "开会", "预约", "改期"]
+INFO_MARKERS = ["template", "deadline", "where", "请问", "咨询"]
 FOLLOWUP_MARKERS = [
     "following up", "follow up", "haven't heard back", "have not heard back",
     "chase", "still waiting",
@@ -52,10 +54,10 @@ def parse_meeting(body: str, mail_date: datetime) -> MeetingAsk | None:
     time_m = re.search(r"\b(\d{1,2}):(\d{2})\b", body)
     if not time_m:
         return None
-    dur_m = re.search(r"(\d+)\s*-\s*minute|(\d+)\s+minutes?\b", body)
+    dur_m = re.search(r"(\d+)\s*-\s*minute|(\d+)\s+minutes?\b|(\d+)\s*分钟", body)
     duration = 30
     if dur_m:
-        duration = int(dur_m.group(1) or dur_m.group(2))
+        duration = int(dur_m.group(1) or dur_m.group(2) or dur_m.group(3))
     date = None
     date_m = re.search(
         r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*\s+(\d{1,2})\b",
@@ -63,9 +65,9 @@ def parse_meeting(body: str, mail_date: datetime) -> MeetingAsk | None:
     if date_m:
         month = MONTHS[date_m.group(1).lower()[:3]]
         date = datetime(mail_date.year, month, int(date_m.group(2)))
-    elif "tomorrow" in body.lower():
+    elif "tomorrow" in body.lower() or "明天" in body:
         date = (mail_date + timedelta(days=1)).replace(hour=0, minute=0)
-    elif "today" in body.lower():
+    elif "today" in body.lower() or "今天" in body:
         date = mail_date.replace(hour=0, minute=0)
     if date is None:
         return None
@@ -83,7 +85,7 @@ def classify(subject: str, body: str, sender: str, mail_date: datetime) -> Class
     if ask is not None and any(w in text for w in MEETING_WORDS):
         return Classification("meeting_request", meeting=ask,
                               reason="time + duration + meeting wording found")
-    if "?" in body and ("template" in text or "deadline" in text or "where" in text):
+    if ("?" in body or "？" in body) and any(w in text for w in INFO_MARKERS):
         return Classification("info_request", reason="question answerable from knowledge base")
     if sum(m in text for m in VAGUE_MARKERS) >= 2 or "?" not in body and len(body.strip()) < 200:
         return Classification("ambiguous", reason="vague wording, no concrete actionable request")
