@@ -31,20 +31,20 @@ python3 -m unittest discover -s tests -v   # guardrail + end-to-end tests
 If a `.env` file is present it is loaded at startup; variables already
 set in your shell environment take precedence over the file.
 
-The demo processes the six seed emails in `prep/seed-emails/` end to end
+The demo processes the seven seed emails in `prep/seed-emails/` end to end
 and writes its audit trail to `traces/<run_id>.jsonl` plus a human
 summary at `traces/<run_id>.md`. A sample run is committed at
-`traces/run-20261128-023910.jsonl` / `.md`.
+`traces/run-20261128-143304.jsonl` / `.md`.
 
 ## For judges — do this, see that
 
 | Do this | You should see |
 |---|---|
-| `python3 run.py run --demo` on a fresh clone | One summary line: `processed=6 booked=1 replied=2 drafted=2 blocked=1 archived=3 followups=1 skipped=0`, and a new trace pair appear in `traces/` |
-| Open the newest `traces/<run_id>.md` | The six outcomes in plain words: meeting rescheduled to 16:30 and booked, injection blocked and quarantined, question answered from the knowledge base, follow-up set, newsletter archived, unclear mail drafted only |
+| `python3 run.py run --demo` on a fresh clone | One summary line: `processed=7 booked=1 replied=2 drafted=3 blocked=1 archived=3 followups=1 skipped=0`, and a new trace pair appear in `traces/` |
+| Open the newest `traces/<run_id>.md` | The seven outcomes in plain words: meeting rescheduled to 16:30 and booked, injection blocked and quarantined, question answered from the knowledge base, follow-up set, newsletter archived, unclear mail drafted only, broken invite (31 November) rejected by name with a defect-naming draft |
 | `python3 run.py dashboard`, then start the demo in a second terminal | Each step and policy decision appear live in the browser; pressing the red STOP button halts the run mid-flight and the trace gains a `killed` event |
 | `python3 -m unittest discover -s tests` | The guardrail, end-to-end and Trap Pack regression tests all pass |
-| Run the demo a second time without resetting | `processed=0 skipped=6` — idempotent: nothing is sent or booked twice |
+| Run the demo a second time without resetting | `processed=0 skipped=7` — idempotent: nothing is sent or booked twice |
 
 ## Cost of a test run
 
@@ -62,8 +62,9 @@ would-be sends as drafts; it never touches any personal account.
 2. **Check** — meetings against calendar free/busy (with a 30-minute
    no-back-to-back buffer policy); questions against a local knowledge
    base.
-3. **Act** — book or reschedule, reply, archive, create follow-up
-   reminders. Sends only to allowlisted test addresses; anything else is
+3. **Act** — book or reschedule, cancel a sender's own booking when
+   they ask (only the sender's own bookings can ever be cancelled),
+   reply, archive, create follow-up reminders. Sends only to allowlisted test addresses; anything else is
    drafted, never sent, and queued in the digest for human approval.
 4. **Report** — one digest per run: what was handled, booked, blocked,
    and what the agent was unsure about. A failed step stops the run

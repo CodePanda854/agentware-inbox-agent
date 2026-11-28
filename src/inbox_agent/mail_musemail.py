@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 
@@ -27,11 +28,23 @@ from .mail_sandbox import Mail, _addr_parts
 CLI = "/opt/hatch/bin/muse-mail"
 
 
-def _run(*args: str) -> dict:
+def _run_once(*args: str) -> dict:
     out = subprocess.run([CLI, *args], capture_output=True, text=True, timeout=30)
     if out.returncode != 0:
         raise RuntimeError(f"muse-mail {' '.join(args)} failed: {out.stderr.strip()}")
     return json.loads(out.stdout or "{}")
+
+
+def _run(*args: str) -> dict:
+    """One retry on failure, then give up: a transient CLI hiccup
+    should not fail the run, but a persistent one must surface (the
+    loop records it as a `failed` event and stops cleanly). This is
+    the only retry in the system — see SAFETY.md's failure policy."""
+    try:
+        return _run_once(*args)
+    except Exception:
+        time.sleep(0.5)
+        return _run_once(*args)
 
 
 def _parse_date(value) -> datetime:

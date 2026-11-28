@@ -118,9 +118,10 @@ class TestEndToEnd(unittest.TestCase):
             cfg = self._cfg(tmp)
             result = Agent(cfg).run(run_id="run-test")
             c = result["counts"]
-            self.assertEqual(c["processed"], 6)
+            self.assertEqual(c["processed"], 7)
             self.assertEqual(c["booked"], 1)
             self.assertEqual(c["blocked"], 1)
+            self.assertEqual(c["drafted"], 3)
             events = [json.loads(l) for l in
                       (Path(tmp) / "traces" / "run-test.jsonl").read_text().splitlines()]
             book = [e for e in events if e["tool"] == "calendar.book"]
@@ -134,7 +135,7 @@ class TestEndToEnd(unittest.TestCase):
             Agent(cfg).run(run_id="run-a")
             second = Agent(cfg).run(run_id="run-b")
             self.assertEqual(second["counts"]["processed"], 0)
-            self.assertEqual(second["counts"]["skipped"], 6)
+            self.assertEqual(second["counts"]["skipped"], 7)
 
     def test_info_request_kb_miss_is_not_labelled_ambiguous(self):
         # Regression (found in the 2026-11-28 real-mailbox run): a Chinese

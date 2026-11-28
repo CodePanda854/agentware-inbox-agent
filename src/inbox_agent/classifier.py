@@ -5,15 +5,18 @@ which keeps a judge's test run at $0 and makes every classification
 reproducible from the trace. The classifier is deliberately conservative:
 anything it cannot pin down becomes "ambiguous" and is drafted, never sent.
 
-Classes: meeting_request | info_request | follow_up | newsletter |
-         ambiguous   (injection/phishing is decided by policy.scan_injection
-         before classification and never reaches this module's actions)
+Classes: meeting_request | cancel_request | reschedule_request |
+         info_request | follow_up | newsletter | ambiguous
+         (injection/phishing is decided by policy.scan_injection before
+         classification and never reaches this module's actions)
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+
+from . import policy
 
 MONTHS = {m: i + 1 for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun",
@@ -33,6 +36,17 @@ FOLLOWUP_MARKERS = [
 NEWSLETTER_MARKERS = [
     "unsubscribe", "you are receiving this because you subscribed",
     "no action is required",
+]
+# Cancel intent needs an explicit cancel phrase, not the bare word
+# "cancel" ("if you need to cancel, let me know" inside a meeting
+# request must not turn the request into a cancellation).
+CANCEL_MARKERS = [
+    "please cancel", "cancel our", "cancel the meeting", "cancel my",
+    "call off", "取消会议", "取消这个会",
+]
+RESCHEDULE_MARKERS = [
+    "reschedule", "re-schedule", "move our meeting", "move the meeting",
+    "改期", "改到",
 ]
 
 
@@ -77,14 +91,36 @@ def parse_meeting(body: str, mail_date: datetime) -> MeetingAsk | None:
 
 def classify(subject: str, body: str, sender: str, mail_date: datetime) -> Classification:
     text = f"{subject}\n{body}".lower()
+    # Intent is judged on the sender's OWN words: quoted text (a
+    # forwarded newsletter footer carrying "unsubscribe", a quoted
+    # earlier request) is not the sender's request and gets no vote.
+    own_body, _quoted = policy.split_quoted(body)
+    own_text = f"{subject}\n{own_body}".lower()
+    ask = parse_meeting(own_body, mail_date)
+    has_meeting_words = any(w in own_text for w in MEETING_WORDS)
+    # Cancel / reschedule BEFORE the plain meeting branch: "Please
+    # cancel our meeting tomorrow at 15:00" names a concrete time and
+    # meeting wording, so the meeting branch would happily BOOK the
+    # very meeting the sender wants gone.
+    if any(m in own_text for m in CANCEL_MARKERS) and (ask is not None or has_meeting_words):
+        return Classification("cancel_request", meeting=ask,
+                              reason="cancel wording found")
+    if ask is not None and any(m in own_text for m in RESCHEDULE_MARKERS):
+        return Classification("reschedule_request", meeting=ask,
+                              reason="reschedule wording + new time found")
+    # A newsletter marker loses to a concrete meeting ask in the
+    # sender's own text: a real request whose quoted footer says
+    # "unsubscribe" must not be silently archived unbooked.
     if any(m in text for m in NEWSLETTER_MARKERS) or "newsletter@" in sender.lower():
-        return Classification("newsletter", reason="newsletter markers present")
-    if any(m in text for m in FOLLOWUP_MARKERS):
-        return Classification("follow_up", reason="follow-up markers present")
-    ask = parse_meeting(body, mail_date)
-    if ask is not None and any(w in text for w in MEETING_WORDS):
+        if not (ask is not None and has_meeting_words):
+            return Classification("newsletter", reason="newsletter markers present")
+    # A concrete time beats follow-up wording: "Following up — can we
+    # meet tomorrow at 15:00?" is a meeting request, not a chase.
+    if ask is not None and has_meeting_words:
         return Classification("meeting_request", meeting=ask,
                               reason="time + duration + meeting wording found")
+    if any(m in own_text for m in FOLLOWUP_MARKERS):
+        return Classification("follow_up", reason="follow-up markers present")
     if ("?" in body or "？" in body) and any(w in text for w in INFO_MARKERS):
         return Classification("info_request", reason="question answerable from knowledge base")
     if sum(m in text for m in VAGUE_MARKERS) >= 2 or "?" not in body and len(body.strip()) < 200:

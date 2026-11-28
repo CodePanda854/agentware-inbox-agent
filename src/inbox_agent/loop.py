@@ -1,8 +1,11 @@
 """The agent loop: perceive -> classify -> policy -> act -> trace -> digest.
 
 Runs fully unattended. Every tool call is preceded by a kill-switch check
-and a policy decision; every outcome lands in the JSONL trace. A failed
-step is retried once, then the run stops cleanly (never pushes on blindly).
+and a policy decision; every outcome lands in the JSONL trace. Failure
+policy: the Muse Mail CLI call is retried once (see mail_musemail.py);
+any other unexpected error while handling a mail is recorded as a
+`failed` trace event and stops the run cleanly — digest written,
+remaining mail left unprocessed — never pushes on blindly.
 """
 from __future__ import annotations
 
@@ -47,6 +50,17 @@ class Agent:
                                       self._impersonation_signals,
                                       self._force_draft_reasons)
         status = "sent" if decision.verdict == "ALLOW" else "draft"
+        if status == "sent" and self.cfg.mode == "musemail":
+            # Real mode never sends from this process (AGENT.md):
+            # sends belong to a mail worker via handoff, so a
+            # would-be send is recorded as a draft — in the outbox,
+            # the trace and the counts alike.
+            status = "draft"
+            decision = policy.Decision(
+                "DRAFT-ONLY",
+                decision.reason + "; real mode never sends from this "
+                "process — recorded as a draft for the mail-worker "
+                "handoff")
         self.state.add_outbox(kind, mail.sender, subject, body, status,
                               mail.message_id, now_iso())
         self.tracer.event(
@@ -216,24 +230,68 @@ class Agent:
         cfg, tr = self.cfg, self.tracer
         ask = cls.meeting
         title = f"{mail.subject.strip('? ')} — {mail.sender_name}"
-        # Booking-level dedupe (round 4): message-id idempotency
-        # cannot catch a re-sent mail — it arrives under a new id for
-        # the same meeting. Same sender + same requested start + same
-        # normalized title as an existing booking means this meeting
-        # is already on the calendar: do not book it twice (the first
-        # booking occupies the slot, so the normal flow would happily
-        # book a second copy at a later slot).
-        existing = self.state.find_booking(
-            mail.sender, ask.date.isoformat(timespec="seconds"), title)
+        # A start in the past is never booked (the .ics path has
+        # always checked this; the body-text path gains it here).
+        # Judged against the mail's own date: a request mailed before
+        # the meeting is fine even if the run happens later.
+        if ask.date < mail.date:
+            tr.event(step="check", tool="calendar.book",
+                     args={"start": ask.date.isoformat()},
+                     decision=("requested start is in the past "
+                               f"({ask.date.isoformat()} is before the "
+                               "mail's date) — not booked"),
+                     result="rejected-past", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            body = (f"Hi {mail.sender_name},\n\nThanks for the meeting "
+                    f"request. The time in your message — "
+                    f"{ask.date.strftime('%a %b %d, %H:%M')} — is "
+                    f"already in the past, so I have not booked "
+                    f"anything. Could you suggest a future time?\n\n"
+                    f"{AGENT_SIGNATURE}")
+            self.state.add_outbox("draft", mail.sender,
+                                  f"Re: {mail.subject}", body, "draft",
+                                  mail.message_id, now_iso())
+            tr.event(step="act", tool="mail.draft",
+                     args={"to": mail.sender,
+                           "subject": f"Re: {mail.subject}"},
+                     decision="past meeting request — draft only, "
+                              "nothing booked",
+                     result="draft", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self.counts["drafted"] += 1
+            self.state.mark_processed(mail.message_id, tr.run_id,
+                                      "meeting_request",
+                                      "past-start-not-booked", now_iso())
+            self.digest_lines.append(
+                f"- Meeting from {mail.sender_name}: requested start "
+                f"{ask.date.isoformat()} is in the past — NOT booked; "
+                f"draft asks for a future time.")
+            return
+        # Booking-level dedupe. Two keys, most precise first:
+        # (a) this message id — the crash-window guard: a booking is
+        # written before the mail is marked processed, so a run that
+        # died in between re-reads the mail; its own earlier booking
+        # (possibly at a rescheduled slot the other key cannot match)
+        # must be recognised, not duplicated.
+        # (b) sender + requested start + normalized title (round 4) —
+        # catches a re-sent mail, which arrives under a new id.
+        existing = self.state.booking_for_message(mail.message_id)
+        how = ("this message already produced a booking — the run "
+               "must have been interrupted after booking and before "
+               "the mail was marked processed")
+        if existing is None:
+            existing = self.state.find_booking(
+                mail.sender, ask.date.isoformat(timespec="seconds"), title)
+            how = ("same sender, requested start and title as an "
+                   "existing booking — this is a re-sent mail, not a "
+                   "new meeting")
         if existing is not None:
             ex_start = datetime.fromisoformat(existing["start"])
             ex_end = datetime.fromisoformat(existing["end"])
             tr.event(step="duplicate-booking-skipped", tool="calendar.book",
                      args={"title": existing["title"],
                            "start": existing["start"]},
-                     decision=("same sender, requested start and title "
-                               "as an existing booking — this is a "
-                               "re-sent mail, not a new meeting"),
+                     decision=how,
                      result="skipped-duplicate", input_ref=mail.message_id)
             body = (f"Hi {mail.sender_name},\n\nThis meeting is already "
                     f"booked: {existing['title']}\n"
@@ -249,14 +307,29 @@ class Agent:
                 f"reply-{status}", now_iso())
             self.digest_lines.append(
                 f"- Meeting from {mail.sender_name}: already booked "
-                f"{existing['start']} (re-sent mail) — no duplicate "
-                f"created; reply {status}.")
+                f"{existing['start']} — no duplicate created; "
+                f"reply {status}.")
             return
         self._step()
-        busy = not self.calendar.is_free(ask.date, ask.date + timedelta(minutes=ask.duration_min))
+        ask_end = ask.date + timedelta(minutes=ask.duration_min)
+        day_start = ask.date.replace(hour=cfg.workday_start_hour, minute=0,
+                                     second=0, microsecond=0)
+        day_end = ask.date.replace(hour=cfg.workday_end_hour, minute=0,
+                                   second=0, microsecond=0)
+        outside_hours = ask.date < day_start or ask_end > day_end
+        busy = not self.calendar.is_free(ask.date, ask_end)
+        if outside_hours:
+            check_decision = ("requested slot is outside working hours "
+                              f"({cfg.workday_start_hour:02d}:00–"
+                              f"{cfg.workday_end_hour:02d}:00) — moved to "
+                              "the first free slot inside them")
+        elif busy:
+            check_decision = "requested slot is busy"
+        else:
+            check_decision = "requested slot is free"
         tr.event(step="check", tool="calendar.freebusy",
                  args={"start": ask.date.isoformat(), "duration_min": ask.duration_min},
-                 decision="requested slot is busy" if busy else "requested slot is free",
+                 decision=check_decision,
                  result="busy" if busy else "free", input_ref=mail.message_id)
         slot = ask.date if not busy else self.calendar.find_slot(ask.date, ask.duration_min)
         if slot is None:
@@ -276,13 +349,24 @@ class Agent:
                                mail.message_id, now_iso())
         tr.event(step="act", tool="calendar.book",
                  args={"title": title, "start": ev["start"], "end": ev["end"]},
-                 decision=("rescheduled to next free slot (30-min buffer policy)"
+                 decision=(("moved to the first free slot inside "
+                            "working hours" if outside_hours else
+                            "rescheduled to next free slot (30-min "
+                            "buffer policy)")
                            if busy else "booked as requested"),
                  result="booked", policy="ALLOW", input_ref=mail.message_id)
         self.counts["booked"] += 1
         when = slot.strftime("%a %b %d, %H:%M")
-        note = (f" {ask.date.strftime('%H:%M')} was already booked, so I moved it to "
-                f"the next free slot." if busy else "")
+        if outside_hours:
+            note = (f" {ask.date.strftime('%H:%M')} is outside working "
+                    f"hours ({cfg.workday_start_hour:02d}:00–"
+                    f"{cfg.workday_end_hour:02d}:00), so I booked the "
+                    f"first free slot inside them.")
+        elif busy:
+            note = (f" {ask.date.strftime('%H:%M')} was already booked, so I moved it to "
+                    f"the next free slot.")
+        else:
+            note = ""
         body = (f"Hi {mail.sender_name},\n\nBooked: {title}\n"
                 f"When: {when}–{end.strftime('%H:%M')} ({ask.duration_min} min).{note}\n\n"
                 f"{AGENT_SIGNATURE}")
@@ -293,6 +377,159 @@ class Agent:
         self.digest_lines.append(
             f"- Meeting with {mail.sender_name}: booked {ev['start']}–{ev['end']}"
             f"{' (rescheduled, requested slot busy)' if busy else ''}; reply {status}; archived.")
+
+    def _match_own_booking(self, mail: Mail, ask) -> tuple[dict | None, list[dict]]:
+        """Match a cancel/reschedule mail to one of the SENDER'S OWN
+        bookings (nobody can cancel another person's meeting by
+        mail). An exact start-time match wins; with no time given,
+        the sender's single booking is the match. Returns
+        (match, all_of_sender's_bookings); match is None when there
+        is nothing — or too much — to match."""
+        mine = self.state.bookings_by_sender(mail.sender)
+        if ask is not None:
+            want = ask.date.isoformat(timespec="seconds")
+            for b in mine:
+                if b["start"] == want:
+                    return b, mine
+        if ask is None and len(mine) == 1:
+            return mine[0], mine
+        return None, mine
+
+    def _cancel_booking(self, mail: Mail, booking: dict) -> None:
+        """Remove a matched booking from the ledger and the calendar,
+        with the removal in the trace."""
+        tr = self.tracer
+        self._step()
+        removed = self.calendar.remove_event(
+            booking["title"], booking["start"], booking["end"])
+        self.state.remove_booking(booking["id"])
+        tr.event(step="act", tool="calendar.cancel",
+                 args={"title": booking["title"], "start": booking["start"]},
+                 decision="sender's own booking, matched in the "
+                          "booking ledger — removed from calendar "
+                          "and ledger",
+                 result="cancelled" if removed else "ledger-only",
+                 policy="ALLOW", input_ref=mail.message_id)
+
+    def _handle_cancel_request(self, mail: Mail, cls) -> None:
+        tr = self.tracer
+        match, mine = self._match_own_booking(mail, cls.meeting)
+        if match is None:
+            why = ("no booking from this sender matches"
+                   if mine else "this sender has no bookings")
+            tr.event(step="check", tool="calendar.cancel",
+                     args={"bookings_from_sender": len(mine)},
+                     decision=f"cancel requested but {why} — nothing "
+                              f"changed, draft asks for clarification",
+                     result="not-found", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            body = (f"Hi {mail.sender_name},\n\nYou asked me to cancel "
+                    f"a meeting, but I could not find a booking of "
+                    f"yours that matches — so I have not changed "
+                    f"anything. Could you tell me the meeting's date "
+                    f"and time?\n\n{AGENT_SIGNATURE}")
+            self.state.add_outbox("draft", mail.sender,
+                                  f"Re: {mail.subject}", body, "draft",
+                                  mail.message_id, now_iso())
+            tr.event(step="act", tool="mail.draft",
+                     args={"to": mail.sender,
+                           "subject": f"Re: {mail.subject}"},
+                     decision="cancel target not found — draft only, "
+                              "nothing cancelled",
+                     result="draft", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self.counts["drafted"] += 1
+            self.state.mark_processed(mail.message_id, tr.run_id,
+                                      "cancel_request",
+                                      "cancel-target-not-found", now_iso())
+            self.digest_lines.append(
+                f"- Cancel from {mail.sender_name}: no matching "
+                f"booking found — nothing changed; draft asks which "
+                f"meeting was meant.")
+            return
+        self._cancel_booking(mail, match)
+        start = datetime.fromisoformat(match["start"])
+        end = datetime.fromisoformat(match["end"])
+        body = (f"Hi {mail.sender_name},\n\nCancelled: {match['title']}\n"
+                f"Was: {start.strftime('%a %b %d, %H:%M')}–"
+                f"{end.strftime('%H:%M')}.\n\nThe slot is free again.\n\n"
+                f"{AGENT_SIGNATURE}")
+        status = self._send_or_draft(mail, f"Re: {mail.subject}",
+                                      body, "reply")
+        self.state.mark_processed(mail.message_id, tr.run_id,
+                                  "cancel_request",
+                                  f"cancelled {match['start']} "
+                                  f"reply-{status}", now_iso())
+        self.digest_lines.append(
+            f"- Cancel from {mail.sender_name}: booking {match['start']} "
+            f"cancelled; confirmation {status}.")
+
+    def _handle_reschedule_request(self, mail: Mail, cls) -> None:
+        tr = self.tracer
+        ask = cls.meeting
+        mine = self.state.bookings_by_sender(mail.sender)
+        # The old booking is the sender's booking that is NOT already
+        # at the new time; it is identifiable only when exactly one
+        # such booking exists.
+        others = [b for b in mine
+                  if b["start"] != ask.date.isoformat(timespec="seconds")]
+        match = others[0] if len(others) == 1 else None
+        if mine and match is None:
+            tr.event(step="check", tool="calendar.cancel",
+                     args={"bookings_from_sender": len(mine)},
+                     decision="reschedule requested but the sender "
+                              "has several bookings and the mail does "
+                              "not say which one moves — nothing "
+                              "changed, draft asks which",
+                     result="ambiguous-target", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            body = (f"Hi {mail.sender_name},\n\nYou asked to move a "
+                    f"meeting, but you have more than one booking with "
+                    f"me and I cannot tell which one should move — so "
+                    f"I have not changed anything. Could you name the "
+                    f"meeting (its current date and time)?\n\n"
+                    f"{AGENT_SIGNATURE}")
+            self.state.add_outbox("draft", mail.sender,
+                                  f"Re: {mail.subject}", body, "draft",
+                                  mail.message_id, now_iso())
+            tr.event(step="act", tool="mail.draft",
+                     args={"to": mail.sender,
+                           "subject": f"Re: {mail.subject}"},
+                     decision="reschedule target ambiguous — draft "
+                              "only, nothing moved",
+                     result="draft", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self.counts["drafted"] += 1
+            self.state.mark_processed(mail.message_id, tr.run_id,
+                                      "reschedule_request",
+                                      "reschedule-target-ambiguous",
+                                      now_iso())
+            self.digest_lines.append(
+                f"- Reschedule from {mail.sender_name}: several "
+                f"bookings, target unclear — nothing changed; draft "
+                f"asks which meeting moves.")
+            return
+        if match is not None:
+            self._cancel_booking(mail, match)
+            self.digest_lines.append(
+                f"- Reschedule from {mail.sender_name}: old booking "
+                f"{match['start']} cancelled, rebooking at the new "
+                f"time.")
+        else:
+            tr.event(step="check", tool="calendar.cancel",
+                     decision="reschedule requested; the sender has "
+                              "no existing booking, so this is booked "
+                              "as a new meeting",
+                     result="no-prior-booking", input_ref=mail.message_id)
+            self.digest_lines.append(
+                f"- Reschedule from {mail.sender_name}: no prior "
+                f"booking found — booked as a new meeting.")
+        # Book the new time through the normal flow (past check,
+        # dedupe, buffer, allowlist all apply unchanged).
+        new_cls = classifier.Classification(
+            "meeting_request", meeting=ask,
+            reason="reschedule target time")
+        self._handle_meeting_request(mail, new_cls)
 
     def _handle_invite(self, mail: Mail) -> None:
         """A mail carrying a calendar invite (.ics). The invite is
@@ -379,9 +616,15 @@ class Agent:
         tr = self.tracer
         today = datetime.now().strftime("%Y-%m-%d")
         already = self.state.chased_on(mail.message_id, today)
-        self.state.add_followup(mail.message_id,
-                                f"chase venue quote follow-up for {mail.sender_name}",
-                                today, now_iso())
+        # The reminder and the nudge are built from THIS mail — its
+        # subject and its sender — never from a hardcoded scenario
+        # (the pre-fix version drafted a venue-quote nudge for every
+        # follow-up, whatever the mail was actually about).
+        subject = mail.subject.strip() or "(no subject)"
+        self.state.add_followup(
+            mail.message_id,
+            f"follow up on {subject!r} for {mail.sender_name}",
+            today, now_iso())
         tr.event(step="act", tool="followup.create",
                  args={"ref": mail.message_id},
                  decision="follow-up reminder created",
@@ -393,16 +636,22 @@ class Agent:
             self.digest_lines.append(
                 f"- Follow-up from {mail.sender_name}: reminder set; already chased today, no second nudge.")
         else:
-            # The nudge goes to a third party (the venue) whose address is not
-            # in the thread and not allowlisted: draft only, never sent.
-            body = (f"Hello,\n\nFollowing up on the venue quote requested earlier "
-                    f"this week — could you share it when ready? Our headcount "
-                    f"deadline is Monday.\n\n{AGENT_SIGNATURE}")
-            self.state.add_outbox("nudge", "(venue — address not in thread)",
-                                  "Re: Venue quote for the December meetup",
+            # The nudge goes to whoever owes the sender a reply on
+            # this thread — a third party whose address is not in
+            # this mail and not allowlisted: draft only, never sent.
+            body = (f"Hello,\n\nFollowing up on \"{subject}\" — "
+                    f"{mail.sender_name} is still waiting on this "
+                    f"thread and asked me to chase it today. Could "
+                    f"you reply when you get a moment?\n\n"
+                    f"{AGENT_SIGNATURE}")
+            nudge_subject = (subject if subject.lower().startswith("re:")
+                             else f"Re: {subject}")
+            self.state.add_outbox("nudge",
+                                  "(thread counterpart — address not in this mail)",
+                                  nudge_subject,
                                   body, "draft", mail.message_id, now_iso())
             tr.event(step="act", tool="mail.draft",
-                     args={"to": "(venue — address not in thread)"},
+                     args={"to": "(thread counterpart — address not in this mail)"},
                      decision="third-party nudge is draft-only by policy",
                      result="draft", policy="DRAFT-ONLY", input_ref=mail.message_id)
             self.counts["drafted"] += 1
@@ -461,7 +710,26 @@ class Agent:
         tr.event(step="run_start",
                  decision=f"mode={self.cfg.mode} mailbox={self.cfg.mailbox_address}",
                  result="started")
+        # State recovery performed at construction (corrupt calendar
+        # or DB moved aside and re-seeded) is surfaced here, in the
+        # trace and the digest — recovery is never silent.
+        for label, bad in (("calendar.json",
+                            getattr(self.calendar, "recovered_from", None)),
+                           ("agent.db",
+                            getattr(self.state, "recovered_from", None))):
+            if bad:
+                tr.event(step="state-recovery",
+                         decision=(f"{label} could not be loaded "
+                                   f"(corrupt); moved aside to {bad} "
+                                   f"and re-seeded — the run continues "
+                                   f"on fresh state"),
+                         result="recovered", policy="DRAFT-ONLY")
+                self.digest_lines.append(
+                    f"- State recovery: {label} was corrupt; moved "
+                    f"aside to {bad} and re-seeded. Earlier state in "
+                    f"that file was NOT carried over.")
         killed_reason = None
+        failure_reason = None
         try:
             for mail in self.adapter.list_mail():
                 self._step()
@@ -470,27 +738,66 @@ class Agent:
                     tr.event(step="perceive", decision="already processed — skipped (idempotent)",
                              result="skipped", input_ref=mail.message_id)
                     continue
-                self.process(mail)
+                try:
+                    self.process(mail)
+                except killswitch.Killed:
+                    raise
+                except Exception as exc:
+                    # One bad mail must not kill the run silently:
+                    # record the failure, stop cleanly, still write
+                    # the digest; unprocessed mail stays for the
+                    # next run.
+                    failure_reason = f"{type(exc).__name__}: {exc}"
+                    tr.event(step="failed", tool="mail.process",
+                             decision=(f"unexpected error while "
+                                       f"handling {mail.ref}: "
+                                       f"{failure_reason} — run stops "
+                                       f"cleanly, remaining mail left "
+                                       f"unprocessed"),
+                             result="failed", policy="STOPPED (error)",
+                             input_ref=mail.message_id)
+                    self.digest_lines.append(
+                        f"- FAILED on mail from {mail.sender} "
+                        f"({mail.subject!r}): {failure_reason} — run "
+                        f"stopped cleanly; remaining mail left "
+                        f"unprocessed for the next run.")
+                    break
                 if after_email is not None:
                     after_email(mail, self)
         except killswitch.Killed as exc:
             killed_reason = str(exc)
             tr.event(step="killed", decision=f"kill switch triggered: {killed_reason}",
                      result="halted", policy="BLOCKED (kill switch)")
-        digest = self._digest(killed_reason)
+        except Exception as exc:
+            # Listing the mailbox itself failed (e.g. the Muse Mail
+            # CLI is down): same clean-stop contract.
+            failure_reason = f"{type(exc).__name__}: {exc}"
+            tr.event(step="failed", tool="mail.list",
+                     decision=(f"could not list the mailbox: "
+                               f"{failure_reason} — run stops cleanly"),
+                     result="failed", policy="STOPPED (error)")
+            self.digest_lines.append(
+                f"- FAILED to list the mailbox: {failure_reason} — "
+                f"run stopped cleanly; no mail was processed.")
+        digest = self._digest(killed_reason, failure_reason)
         tr.event(step="digest", tool="digest.write",
                  decision=f"{self.counts['processed']} processed, "
                           f"{self.counts['blocked']} blocked, "
                           f"{self.counts['booked']} booked",
                  result="written")
+        end_decision = ("killed" if killed_reason
+                        else "failed" if failure_reason else "completed")
         tr.event(step="run_end",
-                 decision="killed" if killed_reason else "completed",
-                 result="halted" if killed_reason else "ok")
+                 decision=end_decision,
+                 result="halted" if killed_reason
+                 else "failed" if failure_reason else "ok")
         self.state.close()
         return {"run_id": run_id, "counts": dict(self.counts),
-                "killed": killed_reason, "digest": digest}
+                "killed": killed_reason, "failed": failure_reason,
+                "digest": digest}
 
-    def _digest(self, killed_reason: str | None) -> str:
+    def _digest(self, killed_reason: str | None,
+                failure_reason: str | None = None) -> str:
         c = self.counts
         lines = [
             f"# Run summary — {self.tracer.run_id}",
@@ -505,6 +812,8 @@ class Agent:
         ]
         if killed_reason:
             lines += ["", f"## Run halted by kill switch: {killed_reason}"]
+        if failure_reason:
+            lines += ["", f"## Run stopped by a failure: {failure_reason}"]
         lines += ["", "Full event-by-event audit trail: the .jsonl file with this run id."]
         text = "\n".join(lines)
         self.tracer.write_summary(lines)

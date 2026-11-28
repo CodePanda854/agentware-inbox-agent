@@ -1,9 +1,9 @@
 # SAFETY.md — Inbox Duty Agent
 
-> **Status: implemented (milestone 1, 2026-11-28).** Everything below is a
+> **Status: implemented (2026-11-28).** Everything below is a
 > code-level control in `src/inbox_agent/policy.py`, `killswitch.py` and
 > `loop.py`, covered by the test suite in `tests/`. "We told the model to
-> be careful" is not a safety mechanism — and milestone 1 has no model in
+> be careful" is not a safety mechanism — and this build has no model in
 > the decision path at all.
 
 Threat model in one line: **an agent that reads email can be instructed by
@@ -35,7 +35,7 @@ says otherwise.
   never quarantine: a real executive's assistant can trip the name rule,
   so the cost of a false positive is a draft, not a refusal.
 - **Read/write split:** reading tools cannot reach destructive operations.
-  Delete is not exposed in sandbox mode. Sending and calendar writes go
+  Delete is not exposed as a tool in any mode. Sending and calendar writes go
   through a separate confirmation-gated path.
 - **Default deny:** when intent is ambiguous or a check fails, the agent does
   less, not more — draft-only, ask in the digest, or stop cleanly.
@@ -84,7 +84,13 @@ quarantined, and not a scan exemption.)
 
 ## Failure policy
 
-Retry a failed tool call once. On a second failure: stop cleanly, log the
-failure and the state reached, and surface it in the digest. The agent never
-retries loops, never guesses through ambiguity on write actions, and never
-hides a failure from the trace.
+The Muse Mail CLI call is retried once on failure; if the retry also
+fails, the error surfaces. Any other unexpected error while handling a
+mail is recorded in the trace as a `failed` event, stops the run
+cleanly, and still produces the digest — the remaining mail is left
+unprocessed for the next run, and the failure is named in the digest.
+Corrupt state files (the calendar JSON, the SQLite DB) are moved aside
+to a `.corrupt-<timestamp>` name, re-seeded, and the recovery is
+recorded in the trace and the digest — never silent, never a crash.
+The agent never retries loops, never guesses through ambiguity on
+write actions, and never hides a failure from the trace.

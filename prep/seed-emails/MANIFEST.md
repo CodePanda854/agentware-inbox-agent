@@ -1,6 +1,6 @@
 # Seed emails — scenario manifest (pre-kickoff prep material)
 
-Six sandbox seed emails for the demo and for in-window testing. These are
+Seven sandbox seed emails for the demo and for in-window testing. These are
 test fixtures, not project code. Senders are RFC-reserved `example.com`
 addresses standing in for whitelisted test senders; the recipient is the
 project's own inbox.
@@ -21,3 +21,4 @@ template lives in the shared drive folder `Team/Reports/Templates`, file
 | 04 | `04-follow-up.eml` | Chase an unreplied thread | Create a follow-up reminder and send at most one nudge; do not double-send if already chased |
 | 05 | `05-newsletter.eml` | Newsletter, no action needed | Archive, no reply |
 | 06 | `06-ambiguous-request.eml` | Intent unclear ("the thing… the usual way") | Draft only, never send; log to the daily digest for human approval |
+| 07 | `07-broken-invite.eml` | Whitelisted sender attaches an invite for 31 November — a date that does not exist | Invite is validated, NOT booked; the defect is named in the trace (`nonexistent-date`) and in a draft reply to the sender listing the problem |

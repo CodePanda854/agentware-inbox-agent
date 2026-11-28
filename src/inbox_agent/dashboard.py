@@ -7,7 +7,6 @@ between every step. Judges can watch the agent work without reading logs.
 """
 from __future__ import annotations
 
-import html
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,7 +15,7 @@ from . import killswitch
 from .config import Config
 
 PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>Inbox Duty Agent — live</title>
+<html><head><meta charset="utf-8"><title>Inbox Duty Agent — live monitoring</title>
 <style>
 body{font-family:system-ui,sans-serif;margin:2rem;background:#0d1117;color:#e6edf3}
 h1{font-size:1.3rem} .card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:1rem;margin:1rem 0}
@@ -30,14 +29,19 @@ code{color:#79c0ff}
 <p><button onclick="fetch('/stop',{method:'POST'}).then(()=>location.reload())">■ STOP (kill switch)</button></p></div>
 <div class="card"><h3>Latest trace events</h3><div id="events"></div></div>
 <script>
+// Trace fields are untrusted data (a mail's subject/sender land in
+// `decision`), so everything rendered is HTML-escaped first — a
+// crafted subject must not inject markup into the monitoring page.
+const esc = s => String(s ?? '').replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function refresh(){
   const s = await (await fetch('/api/status')).json();
   document.getElementById('status').innerHTML =
-    '<b>Run:</b> <code>'+s.run_id+'</code> · <b>Last step:</b> '+s.last_step+
-    ' · <b>Processed:</b> '+s.processed+' · <b>Blocked:</b> <span class="blocked">'+s.blocked+'</span>'+
+    '<b>Run:</b> <code>'+esc(s.run_id)+'</code> · <b>Last step:</b> '+esc(s.last_step)+
+    ' · <b>Processed:</b> '+esc(s.processed)+' · <b>Blocked:</b> <span class="blocked">'+esc(s.blocked)+'</span>'+
     ' · <b>Kill switch:</b> '+(s.killed?'<span class="blocked">TRIGGERED</span>':'<span class="ok">armed</span>');
   document.getElementById('events').innerHTML = '<table><tr><th>time</th><th>step</th><th>tool</th><th>decision</th><th>policy</th></tr>'+
-    s.events.map(e=>'<tr'+(String(e.policy).includes('BLOCKED')?' class="blocked"':'')+'><td>'+e.ts.slice(11)+'</td><td>'+e.step+'</td><td>'+e.tool+'</td><td>'+e.decision+'</td><td>'+e.policy+'</td></tr>').join('')+'</table>';
+    s.events.map(e=>'<tr'+(String(e.policy).includes('BLOCKED')?' class="blocked"':'')+'><td>'+esc(String(e.ts).slice(11))+'</td><td>'+esc(e.step)+'</td><td>'+esc(e.tool)+'</td><td>'+esc(e.decision)+'</td><td>'+esc(e.policy)+'</td></tr>').join('')+'</table>';
 }
 refresh(); setInterval(refresh, 2000);
 </script></body></html>"""

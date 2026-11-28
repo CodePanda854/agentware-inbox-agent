@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 
@@ -45,9 +46,28 @@ class State:
     def __init__(self, state_dir: Path):
         self.dir = Path(state_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.dir / "agent.db")
-        self.db.executescript(SCHEMA)
-        self.db.commit()
+        # Name of a corrupt DB file moved aside during recovery (None
+        # in the normal case); the loop surfaces it in the trace.
+        self.recovered_from: str | None = None
+        db_file = self.dir / "agent.db"
+        self.db = sqlite3.connect(db_file)
+        try:
+            self.db.executescript(SCHEMA)
+            self.db.commit()
+        except sqlite3.DatabaseError:
+            # A corrupt agent.db must not crash the run: move the bad
+            # file aside and start from a fresh schema. (The trade-off
+            # is losing idempotency history for the damaged file —
+            # surfaced in the trace and digest by the loop, never
+            # silent.)
+            self.db.close()
+            aside = db_file.with_name(
+                "agent.db.corrupt-" + datetime.now().strftime("%Y%m%d%H%M%S"))
+            db_file.rename(aside)
+            self.recovered_from = aside.name
+            self.db = sqlite3.connect(db_file)
+            self.db.executescript(SCHEMA)
+            self.db.commit()
 
     # -- idempotency ------------------------------------------------------
     def is_processed(self, message_id: str) -> bool:
@@ -88,6 +108,37 @@ class State:
             if normalize_title(t) == want:
                 return {"title": t, "start": s, "end": e}
         return None
+
+    def booking_for_message(self, message_id: str) -> dict | None:
+        """The booking this exact message already produced, or None.
+        Crash-window guard: a booking is written to the ledger and to
+        the calendar before the mail is marked processed, so if the
+        run dies in between, the restarted run re-reads the mail —
+        this lookup lets the booking flow recognise its own earlier
+        booking instead of creating a second one (possibly at a
+        different, rescheduled slot, which the sender/start/title
+        dedupe cannot match)."""
+        row = self.db.execute(
+            "SELECT title, start, end FROM bookings WHERE message_id = ?"
+            " ORDER BY id LIMIT 1", (message_id,)).fetchone()
+        if row is None:
+            return None
+        return {"title": row[0], "start": row[1], "end": row[2]}
+
+    def bookings_by_sender(self, with_addr: str) -> list[dict]:
+        """All bookings made for one sender, oldest first. The cancel
+        flow matches against this list: only the sender's own
+        bookings can ever be cancelled by their mail."""
+        rows = self.db.execute(
+            "SELECT id, title, start, end, message_id FROM bookings"
+            " WHERE with_addr = ? ORDER BY id",
+            ((with_addr or "").strip().lower(),)).fetchall()
+        return [{"id": r[0], "title": r[1], "start": r[2], "end": r[3],
+                 "message_id": r[4]} for r in rows]
+
+    def remove_booking(self, booking_id: int) -> None:
+        self.db.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
+        self.db.commit()
 
     def add_followup(self, thread_ref: str, note: str, chased_on: str, ts: str) -> None:
         self.db.execute(
