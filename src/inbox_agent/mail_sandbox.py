@@ -33,6 +33,26 @@ def _addr_parts(header: str) -> tuple[str, str]:
     return addr, name or addr
 
 
+def _part_text(part) -> str:
+    """Decoded text/plain content of one MIME part.
+
+    Mail with no declared charset and non-ASCII bytes (common for CJK mail
+    written by simple tools) decodes to U+FFFD replacement characters under
+    policy.default; retry those raw bytes as UTF-8 before giving up."""
+    try:
+        content = part.get_content()
+    except Exception:
+        content = ""
+    if (isinstance(content, str) and "�" in content
+            and part.get_content_charset() is None):
+        raw = part.get_payload(decode=True) or b""
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            pass  # keep the replacement-char version; nothing better exists
+    return content if isinstance(content, str) else ""
+
+
 def parse_eml(path: Path) -> Mail:
     # policy.default decodes RFC 2047 headers (e.g. subjects with em-dashes)
     # into plain str and exposes get_content() for decoded bodies.
@@ -42,10 +62,10 @@ def parse_eml(path: Path) -> Mail:
     if msg.is_multipart():
         for part in msg.walk():
             if part.get_content_type() == "text/plain":
-                body = part.get_content()
+                body = _part_text(part)
                 break
     else:
-        body = msg.get_content() if msg.get_content_type() == "text/plain" else ""
+        body = _part_text(msg) if msg.get_content_type() == "text/plain" else ""
     try:
         date_hdr = msg["Date"]
         if hasattr(date_hdr, "datetime") and date_hdr.datetime is not None:

@@ -198,21 +198,37 @@ class Agent:
 
     def _handle_ambiguous(self, mail: Mail, cls) -> None:
         tr = self.tracer
-        body = (f"Hi {mail.sender_name},\n\nThanks for your email. I could not "
-                f"tell exactly what you need, so I have not taken any action. "
-                f"Could you spell out the task?\n\n{AGENT_SIGNATURE}")
-        # Ambiguous intent is draft-only even for allowlisted senders.
+        # Two distinct cases land here and the trace must not conflate them:
+        # a genuine info_request whose answer is missing from the knowledge
+        # base (intent understood, answer unknown), and truly ambiguous mail
+        # (intent unclear). Both are draft-only, even for allowlisted senders.
+        kb_miss = cls.kind == "info_request"
+        if kb_miss:
+            body = (f"Hi {mail.sender_name},\n\nThanks for your question. It is "
+                    f"not covered by my knowledge base, so I have flagged it "
+                    f"for a human to answer rather than guess.\n\n{AGENT_SIGNATURE}")
+            decision = "info_request, knowledge base miss — draft only, ask in digest"
+            kind, outcome = "info_request", "kb-miss-draft-only"
+            digest = (f"- Info request from {mail.sender_name} ({mail.subject!r}): "
+                      f"not in knowledge base — draft only, needs human approval.")
+        else:
+            body = (f"Hi {mail.sender_name},\n\nThanks for your email. I could not "
+                    f"tell exactly what you need, so I have not taken any action. "
+                    f"Could you spell out the task?\n\n{AGENT_SIGNATURE}")
+            decision = f"ambiguous intent ({cls.reason}) — draft only, ask in digest"
+            kind, outcome = "ambiguous", "draft-only"
+            digest = (f"- Ambiguous mail from {mail.sender_name} ({mail.subject!r}): "
+                      f"draft only, needs human approval.")
         self.state.add_outbox("draft", mail.sender, f"Re: {mail.subject}",
                               body, "draft", mail.message_id, now_iso())
         tr.event(step="act", tool="mail.draft",
                  args={"to": mail.sender, "subject": f"Re: {mail.subject}"},
-                 decision=f"ambiguous intent ({cls.reason}) — draft only, ask in digest",
+                 decision=decision,
                  result="draft", policy="DRAFT-ONLY", input_ref=mail.message_id)
         self.counts["drafted"] += 1
-        self.state.mark_processed(mail.message_id, tr.run_id, "ambiguous",
-                                  "draft-only", now_iso())
-        self.digest_lines.append(
-            f"- Ambiguous mail from {mail.sender_name} ({mail.subject!r}): draft only, needs human approval.")
+        self.state.mark_processed(mail.message_id, tr.run_id, kind,
+                                  outcome, now_iso())
+        self.digest_lines.append(digest)
 
     # -- main entry ---------------------------------------------------------
     def run(self, run_id: str | None = None, after_email=None) -> dict:

@@ -136,6 +136,36 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(second["counts"]["processed"], 0)
             self.assertEqual(second["counts"]["skipped"], 6)
 
+    def test_info_request_kb_miss_is_not_labelled_ambiguous(self):
+        # Regression (found in the 2026-11-28 real-mailbox run): a Chinese
+        # info question the KB cannot answer was drafted correctly, but the
+        # trace and digest called it "ambiguous". The intent was understood;
+        # only the answer was missing — the records must say so.
+        with tempfile.TemporaryDirectory() as tmp:
+            seeds = Path(tmp) / "seeds"
+            seeds.mkdir()
+            (seeds / "01-kb-miss.eml").write_text(
+                "From: Carol Wang <carol.wang@example.com>\n"
+                "To: muse-pydj@muse.ai\n"
+                "Subject: 请问：演示视频用什么格式提交？\n"
+                "Date: Sat, 28 Nov 2026 10:55:00 +0800\n"
+                "Message-ID: <test-kb-miss@sandbox.local>\n\n"
+                "你好，请问演示视频最长可以几分钟？需要英文旁白吗？谢谢。\n")
+            cfg = load_config(state_dir=Path(tmp) / "state",
+                              trace_dir=Path(tmp) / "traces", seed_dir=seeds)
+            result = Agent(cfg).run(run_id="run-kbmiss")
+            self.assertEqual(result["counts"]["drafted"], 1)
+            events = [json.loads(l) for l in
+                      (Path(tmp) / "traces" / "run-kbmiss.jsonl").read_text().splitlines()]
+            classify = [e for e in events if e["step"] == "classify"]
+            self.assertTrue(classify[0]["decision"].startswith("info_request"))
+            act = [e for e in events if e["step"] == "act"]
+            self.assertIn("knowledge base miss", act[0]["decision"])
+            self.assertNotIn("ambiguous", act[0]["decision"])
+            digest = (Path(tmp) / "traces" / "run-kbmiss.md").read_text()
+            self.assertIn("Info request", digest)
+            self.assertNotIn("Ambiguous mail", digest)
+
     def test_kill_switch_halts_mid_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = self._cfg(tmp)
