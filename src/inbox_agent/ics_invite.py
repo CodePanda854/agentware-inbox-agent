@@ -17,15 +17,25 @@ quotes the details to the sender).
 A defective invite is never booked and never silently dropped: the
 loop drafts a reply naming the defects. A valid invite is handed to
 the normal meeting flow unchanged (grid, buffer and allowlist rules
-all still apply there). The invite's wall-clock time is used as local
-time, matching how the body-text meeting parser treats times; the
-TZID is used for the contradiction check, not for conversion.
+all still apply there).
+
+Time zones (optimisation round 4): a DTSTART/DTEND carrying a TZID
+or a UTC 'Z' suffix is converted into the agent's local zone (the
+loop passes `cfg.local_tz`) before the start-in-past check and before
+booking, so a 10:00 America/New_York invite books at the correct
+local slot. Floating values (no TZID, no 'Z') keep the original
+treatment — wall-clock as local time, matching the body-text meeting
+parser. An unresolvable TZID also falls back to wall-clock: a zone we
+cannot resolve cannot be converted, and the contradiction check
+already treats it as no-opinion. Calling validate()/to_meeting_ask()
+without a local zone keeps the legacy no-conversion behaviour.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .classifier import MeetingAsk
 
@@ -165,6 +175,52 @@ def _to_dt(parts: tuple) -> datetime | None:
         return None
 
 
+def _event_zone(is_utc: bool, tzid: str | None) -> tzinfo | None:
+    """The zone one DTSTART/DTEND value declares: UTC for a 'Z'
+    suffix, ZoneInfo for a TZID. None for a floating value, and None
+    for a TZID this machine cannot resolve (treated as floating)."""
+    if is_utc:
+        return timezone.utc
+    if tzid:
+        try:
+            return ZoneInfo(tzid.strip().strip('"'))
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            return None
+    return None
+
+
+def _zoned_dt(parts: tuple, is_utc: bool, tzid: str | None) -> datetime | None:
+    """The written components as a datetime, aware when the value
+    declares a resolvable zone, naive otherwise. None when the date
+    does not exist."""
+    dt = _to_dt(parts)
+    if dt is None:
+        return None
+    zone = _event_zone(is_utc, tzid)
+    return dt.replace(tzinfo=zone) if zone is not None else dt
+
+
+def local_start_end(ev: IcsEvent, local_tz: tzinfo | None
+                    ) -> tuple[datetime | None, datetime | None]:
+    """(start, end) as naive local datetimes. Zone-carrying values
+    are converted into local_tz; floating values pass through as
+    wall-clock. With local_tz=None no conversion happens at all (the
+    legacy behaviour the round-1 tests pin). None where a value has
+    no date-time shape or the date does not exist."""
+    if local_tz is None:
+        return (_to_dt(ev.start_parts) if ev.start_parts else None,
+                _to_dt(ev.end_parts) if ev.end_parts else None)
+    out: list[datetime | None] = []
+    for parts, is_utc, tzid in (
+            (ev.start_parts, ev.start_utc, ev.dtstart_tzid),
+            (ev.end_parts, ev.end_utc, ev.dtend_tzid)):
+        dt = _zoned_dt(parts, is_utc, tzid) if parts else None
+        if dt is not None and dt.tzinfo is not None:
+            dt = dt.astimezone(local_tz).replace(tzinfo=None)
+        out.append(dt)
+    return out[0], out[1]
+
+
 def _fmt(parts: tuple) -> str:
     return (f"{parts[0]:04d}-{parts[1]:02d}-{parts[2]:02d} "
             f"{parts[3]:02d}:{parts[4]:02d}")
@@ -198,9 +254,12 @@ def _body_zone(body: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def validate(ev: IcsEvent, body: str, mail_date: datetime) -> list[Defect]:
+def validate(ev: IcsEvent, body: str, mail_date: datetime,
+             local_tz: tzinfo | None = None) -> list[Defect]:
     """All defects found in the invite, in check order. An empty list
-    means the invite is bookable as given."""
+    means the invite is bookable as given. When local_tz is given,
+    ordering and the past check are judged on the actual instants /
+    the local conversion, not the written wall-clock components."""
     defects: list[Defect] = []
     if ev.start_parts is None or ev.end_parts is None:
         missing = [name for name, parts in
@@ -218,12 +277,29 @@ def validate(ev: IcsEvent, body: str, mail_date: datetime) -> list[Defect]:
                 "nonexistent-date",
                 f"the invite's date {_fmt_date(bad)} does not exist "
                 f"on the calendar"))
-        if ev.end_parts <= ev.start_parts:
+        # Ordering: compare the instants when both ends resolve to
+        # datetimes of the same kind (both aware or both naive) —
+        # written components can invert across zones (a 12:00 UTC end
+        # is before a 10:00 New York start). Mixed kinds fall back to
+        # the written components, as before.
+        zoned_start = _zoned_dt(ev.start_parts, ev.start_utc, ev.dtstart_tzid)
+        zoned_end = _zoned_dt(ev.end_parts, ev.end_utc, ev.dtend_tzid)
+        if (zoned_start is not None and zoned_end is not None
+                and (zoned_start.tzinfo is not None)
+                == (zoned_end.tzinfo is not None)):
+            inverted = zoned_end <= zoned_start
+        else:
+            inverted = ev.end_parts <= ev.start_parts
+        if inverted:
             defects.append(Defect(
                 "end-not-after-start",
                 f"the invite's end ({_fmt(ev.end_parts)}) is not after "
                 f"its start ({_fmt(ev.start_parts)})"))
-        if start_dt is not None and start_dt < mail_date:
+        # The past check is judged in local time: a 10:00 New York
+        # invite is not "in the past" at 14:00 local just because the
+        # written hour is smaller.
+        local_start, _ = local_start_end(ev, local_tz)
+        if local_start is not None and local_start < mail_date:
             defects.append(Defect(
                 "start-in-past",
                 f"the invite's start ({_fmt(ev.start_parts)}) is in "
@@ -238,10 +314,12 @@ def validate(ev: IcsEvent, body: str, mail_date: datetime) -> list[Defect]:
     return defects
 
 
-def to_meeting_ask(ev: IcsEvent) -> MeetingAsk | None:
-    """The invite as a MeetingAsk for the normal booking flow. Only
-    called after validate() returned no defects."""
-    start, end = _to_dt(ev.start_parts), _to_dt(ev.end_parts)
+def to_meeting_ask(ev: IcsEvent, local_tz: tzinfo | None = None
+                   ) -> MeetingAsk | None:
+    """The invite as a MeetingAsk for the normal booking flow, in
+    naive local time (zone-carrying values converted into local_tz).
+    Only called after validate() returned no defects."""
+    start, end = local_start_end(ev, local_tz)
     if start is None or end is None:
         return None
     duration = int((end - start).total_seconds() // 60)

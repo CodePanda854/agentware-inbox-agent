@@ -6,8 +6,16 @@ before its actions are considered done.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
+
+
+def normalize_title(title: str) -> str:
+    """Title comparison key for booking dedupe: case, whitespace and
+    trailing punctuation differences in a re-sent mail must not make
+    the same meeting look like a new one."""
+    return re.sub(r"\s+", " ", (title or "").strip().lower()).strip(" .?!")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS processed (
@@ -65,6 +73,21 @@ class State:
             (title, start, end, with_addr, message_id, ts),
         )
         self.db.commit()
+
+    def find_booking(self, with_addr: str, start: str, title: str) -> dict | None:
+        """An existing booking by this sender at this start time with
+        the same (normalized) title, or None. This is the booking-level
+        dedupe key: message-id idempotency cannot catch a re-sent mail,
+        which arrives under a new id for the same meeting."""
+        rows = self.db.execute(
+            "SELECT title, start, end FROM bookings"
+            " WHERE with_addr = ? AND start = ?",
+            ((with_addr or "").strip().lower(), start)).fetchall()
+        want = normalize_title(title)
+        for t, s, e in rows:
+            if normalize_title(t) == want:
+                return {"title": t, "start": s, "end": e}
+        return None
 
     def add_followup(self, thread_ref: str, note: str, chased_on: str, ts: str) -> None:
         self.db.execute(

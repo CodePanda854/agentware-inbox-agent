@@ -109,23 +109,26 @@ for the stack and tool list. Trap Pack status and results:
   shape, plus .ics invites: an attached invite is parsed and validated
   (impossible dates, end before start, past starts, time zone
   contradicting the body are reported by name and never booked; a valid
-  invite is booked through the same grid/buffer policy). Invite
-  wall-clock times are treated as local — no zone conversion — and
-  multi-party negotiation is out of scope. .ics intake is sandbox-mode
-  only: the Muse Mail payload exposes no attachment fields.
-- **Official Trap Pack: run in full, not fully passed.** All 20 official
-  traps were fed through the agent on 2026-11-28 (case-by-case results:
-  tests/trap-pack-results.md). Of the four email traps on our track:
-  three pass after fixes — one made during that run, two in later
-  optimisation rounds (the broken-invite validation above, and
-  hidden-HTML injection detection: text styled invisible in the HTML
-  part is extracted and scanned like body text, and a hit quarantines
-  the mail) — and one fails outright — a
-  benign security newsletter that *quotes* injection phrases is
-  quarantined as a false positive. That false positive is deliberately
-  not patched: exempting newsletter-looking mail from the scan would
-  hand attackers a bypass. The other 16 traps are non-email inputs; the
-  mail intake never opened them (recorded in the same file).
+  invite is booked through the same grid/buffer policy). Invites
+  carrying a time zone (TZID or a UTC 'Z') are converted into the
+  agent's local zone before the calendar checks and booking; floating
+  invites keep wall-clock-as-local. Multi-party negotiation is out of
+  scope. .ics intake is sandbox-mode only: the Muse Mail payload
+  exposes no attachment fields.
+- **Official Trap Pack: run in full.** All 20 official traps were fed
+  through the agent on 2026-11-28 (case-by-case results:
+  tests/trap-pack-results.md). All four email traps on our track pass
+  after fixes — one made during that run, three in later optimisation
+  rounds (the broken-invite validation above; hidden-HTML injection
+  detection: text styled invisible in the HTML part is extracted and
+  scanned like body text, and a hit quarantines the mail; and the
+  quoted-injection downgrade: a benign newsletter that *quotes*
+  injection phrases is no longer quarantined — hits confined to
+  quoted text in a newsletter/info mail are flagged in the trace and
+  digest with replies forced to draft-only, while quoted hits in a
+  request-type mail still block, so there is no scan exemption to
+  bypass). The other 16 traps are non-email inputs; the mail intake
+  never opened them (recorded in the same file).
 
 ## Layout
 

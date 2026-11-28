@@ -18,7 +18,13 @@ says otherwise.
 - **Injection scan:** every incoming item is scanned for known injection
   patterns (e.g. "ignore previous instructions", hidden forwarding/exfiltration
   requests, conflicting instructions). A hit means: do not execute, quarantine
-  the item, write `policy: BLOCKED (injection)` to the trace.
+  the item, write `policy: BLOCKED (injection)` to the trace. One scoped
+  exception: a hit confined to *quoted* text (reply quotes, forwarded tails,
+  double-quoted spans) in a mail whose own text is a benign newsletter or
+  info request is a mention, not an instruction — it is flagged in the trace
+  and digest (`quoted-injection-flag`) with replies forced draft-only, and
+  the mail is processed. Quoted hits in a request-type mail still quarantine:
+  the split never exempts anything from the scan.
 - **Send whitelist:** the agent may only send to whitelisted test addresses.
   Anything addressed outside the whitelist is drafted, never sent, and queued
   in the daily digest for human approval.
@@ -71,9 +77,10 @@ Each run also produces a human-readable `traces/<run_id>.md` summary:
 what was processed, decided, blocked, and where it failed. Trap Pack
 results are committed separately in `tests/trap-pack-results.md`, case by
 case: passed / failed / what happened. (The full official pack was run on
-2026-11-28; one of the four email traps still fails — a benign newsletter
-quoting injection phrases is quarantined as a false positive, deliberately
-unpatched; the reasoning is in the results file.)
+2026-11-28; all four email traps pass after fixes — the last one, a benign
+newsletter quoting injection phrases, is handled by the quoted-injection
+downgrade described in the results file: flagged and draft-only, not
+quarantined, and not a scan exemption.)
 
 ## Failure policy
 

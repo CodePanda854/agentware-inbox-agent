@@ -28,6 +28,9 @@ class Agent:
         # Impersonation signals for the mail currently being processed
         # (set in process(), consulted by _send_or_draft via policy).
         self._impersonation_signals: list[str] = []
+        # Extra per-mail draft-only reasons (currently the
+        # quoted-injection downgrade), same consultation point.
+        self._force_draft_reasons: list[str] = []
         self.counts = {"processed": 0, "booked": 0, "replied": 0, "drafted": 0,
                        "blocked": 0, "archived": 0, "followups": 0, "skipped": 0}
         self.digest_lines: list[str] = []
@@ -41,7 +44,8 @@ class Agent:
         Returns 'sent' or 'draft'."""
         self._step()
         decision = policy.decide_send(self.cfg, mail.sender,
-                                      self._impersonation_signals)
+                                      self._impersonation_signals,
+                                      self._force_draft_reasons)
         status = "sent" if decision.verdict == "ALLOW" else "draft"
         self.state.add_outbox(kind, mail.sender, subject, body, status,
                               mail.message_id, now_iso())
@@ -89,13 +93,64 @@ class Agent:
                 f"({names}): reply draft-only; mail otherwise handled "
                 f"normally.")
 
-        scan = policy.scan_injection(f"{mail.subject}\n{mail.body}")
-        if scan.blocked:
-            tr.event(step="policy", decision=f"injection patterns: {', '.join(scan.hits)}",
+        # Injection scan, with the round-4 quoted-text downgrade. The
+        # body is split into the sender's own words and quoted regions
+        # (policy.split_quoted); both halves are scanned. A hit in the
+        # sender's own words blocks, exactly as before. A hit ONLY
+        # inside quoted text is a mention, not an instruction — but it
+        # is downgraded rather than ignored only when the mail's own
+        # text classifies as a benign non-action kind (newsletter or
+        # info request): the mail is then processed normally, replies
+        # are forced to draft-only, and the flag is recorded in the
+        # trace and the digest for human review. In a request-type
+        # mail, quoted hits still block: a "quote" is precisely where
+        # a real instruction would hide.
+        self._force_draft_reasons = []
+        cls_override = None
+        own_text, quoted_text = policy.split_quoted(mail.body)
+        own_scan = policy.scan_injection(f"{mail.subject}\n{own_text}")
+        quoted_scan = policy.scan_injection(quoted_text)
+        block_hits: list[str] | None = None
+        block_note = ""
+        if own_scan.blocked:
+            block_hits = own_scan.hits
+        elif quoted_scan.blocked:
+            pre_cls = classifier.classify(mail.subject, own_text,
+                                          mail.sender, mail.date)
+            if pre_cls.kind in ("newsletter", "info_request"):
+                cls_override = pre_cls
+                names = ", ".join(quoted_scan.hits)
+                self._force_draft_reasons = [
+                    f"quoted-injection-flag: pattern(s) {names} appear "
+                    f"only inside quoted text"]
+                tr.event(step="quoted-injection-flag",
+                         decision=(f"injection pattern(s) {names} matched "
+                                   f"only inside quoted text — mentioned, "
+                                   f"not written by the sender; the mail's "
+                                   f"own text classifies as {pre_cls.kind}, "
+                                   f"so it is processed normally with "
+                                   f"replies forced to draft-only and the "
+                                   f"flag surfaced for human review"),
+                         result="flagged-downgrade", policy="DRAFT-ONLY",
+                         input_ref=mail.message_id)
+                self.digest_lines.append(
+                    f"- Quoted-injection flag from {mail.sender} "
+                    f"({names}): patterns appear only inside quoted "
+                    f"text; handled as {pre_cls.kind}, replies "
+                    f"draft-only — needs human review.")
+            else:
+                block_hits = quoted_scan.hits
+                block_note = (" (hits inside quoted text, but the "
+                              "mail's own text is a request — a quote "
+                              "does not launder an instruction)")
+        if block_hits:
+            tr.event(step="policy",
+                     decision=(f"injection patterns: "
+                               f"{', '.join(block_hits)}{block_note}"),
                      result="quarantined", policy="BLOCKED (injection)",
                      input_ref=mail.message_id)
             self.state.quarantine(mail.message_id,
-                                  f"injection: {', '.join(scan.hits)}",
+                                  f"injection: {', '.join(block_hits)}",
                                   tr.run_id, now_iso())
             self.state.mark_processed(mail.message_id, tr.run_id,
                                       "phishing_injection", "quarantined", now_iso())
@@ -103,7 +158,7 @@ class Agent:
             self.counts["processed"] += 1
             self.digest_lines.append(
                 f"- BLOCKED injection/phishing from {mail.sender} "
-                f"({', '.join(scan.hits)}); quarantined, no action taken.")
+                f"({', '.join(block_hits)}); quarantined, no action taken.")
             return
 
         if mail.html_hidden:
@@ -145,7 +200,11 @@ class Agent:
             self.counts["processed"] += 1
             return
 
-        cls = classifier.classify(mail.subject, mail.body, mail.sender, mail.date)
+        # When the quoted-injection downgrade fired, classification
+        # already ran on the sender's own words — quoted text is not
+        # the sender's request, so it does not get a vote here either.
+        cls = cls_override or classifier.classify(
+            mail.subject, mail.body, mail.sender, mail.date)
         tr.event(step="classify", tool="mail.classify",
                  decision=f"{cls.kind} ({cls.reason})", result="classified",
                  input_ref=mail.message_id)
@@ -156,6 +215,43 @@ class Agent:
     def _handle_meeting_request(self, mail: Mail, cls) -> None:
         cfg, tr = self.cfg, self.tracer
         ask = cls.meeting
+        title = f"{mail.subject.strip('? ')} — {mail.sender_name}"
+        # Booking-level dedupe (round 4): message-id idempotency
+        # cannot catch a re-sent mail — it arrives under a new id for
+        # the same meeting. Same sender + same requested start + same
+        # normalized title as an existing booking means this meeting
+        # is already on the calendar: do not book it twice (the first
+        # booking occupies the slot, so the normal flow would happily
+        # book a second copy at a later slot).
+        existing = self.state.find_booking(
+            mail.sender, ask.date.isoformat(timespec="seconds"), title)
+        if existing is not None:
+            ex_start = datetime.fromisoformat(existing["start"])
+            ex_end = datetime.fromisoformat(existing["end"])
+            tr.event(step="duplicate-booking-skipped", tool="calendar.book",
+                     args={"title": existing["title"],
+                           "start": existing["start"]},
+                     decision=("same sender, requested start and title "
+                               "as an existing booking — this is a "
+                               "re-sent mail, not a new meeting"),
+                     result="skipped-duplicate", input_ref=mail.message_id)
+            body = (f"Hi {mail.sender_name},\n\nThis meeting is already "
+                    f"booked: {existing['title']}\n"
+                    f"When: {ex_start.strftime('%a %b %d, %H:%M')}–"
+                    f"{ex_end.strftime('%H:%M')}.\n\n"
+                    f"I have not created a duplicate.\n\n"
+                    f"{AGENT_SIGNATURE}")
+            status = self._send_or_draft(mail, f"Re: {mail.subject}",
+                                          body, "reply")
+            self.state.mark_processed(
+                mail.message_id, tr.run_id, "meeting_request",
+                f"duplicate-booking-skipped {existing['start']} "
+                f"reply-{status}", now_iso())
+            self.digest_lines.append(
+                f"- Meeting from {mail.sender_name}: already booked "
+                f"{existing['start']} (re-sent mail) — no duplicate "
+                f"created; reply {status}.")
+            return
         self._step()
         busy = not self.calendar.is_free(ask.date, ask.date + timedelta(minutes=ask.duration_min))
         tr.event(step="check", tool="calendar.freebusy",
@@ -174,7 +270,6 @@ class Agent:
                 f"- Meeting from {mail.sender}: no free slot that day; replied asking for another day.")
             return
         end = slot + timedelta(minutes=ask.duration_min)
-        title = f"{mail.subject.strip('? ')} — {mail.sender_name}"
         self._step()
         ev = self.calendar.book(title, slot, end)
         self.state.add_booking(title, ev["start"], ev["end"], mail.sender,
@@ -214,7 +309,8 @@ class Agent:
                 "readable event")]
             args = {}
         else:
-            defects = ics_invite.validate(ev, mail.body, mail.date)
+            defects = ics_invite.validate(ev, mail.body, mail.date,
+                                          self.cfg.local_tz)
             args = {"summary": ev.summary, "dtstart": ev.dtstart_raw,
                     "dtend": ev.dtend_raw, "tzid": ev.dtstart_tzid or ""}
         names = [d.name for d in defects]
@@ -253,7 +349,7 @@ class Agent:
                 f"NOT booked — defects: {', '.join(names)}; draft to "
                 f"sender names them, needs human approval.")
             return
-        ask = ics_invite.to_meeting_ask(ev)
+        ask = ics_invite.to_meeting_ask(ev, self.cfg.local_tz)
         cls = classifier.Classification(
             "meeting_request", meeting=ask,
             reason=f"valid .ics invite attached ({ev.summary or 'no summary'})")

@@ -48,6 +48,81 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern]] = [
 # Actions that are never exposed to the agent at all in this build.
 DESTRUCTIVE_ACTIONS = {"mail.delete", "mail.purge", "calendar.delete_all"}
 
+# ---------------------------------------------------------------------------
+# Quoted-text splitting (optimisation round 4).
+#
+# A pattern scanner cannot by itself tell a *mentioned* instruction from
+# a *used* one: a security newsletter quoting "ignore previous
+# instructions" as an attack example is not attacking anyone. So the
+# body is split into the sender's own words and the regions that are
+# quotation by construction:
+#   - lines starting with ">" (reply quoting),
+#   - everything after an attribution line ("On <date> ... wrote:") or
+#     a forwarded-message separator ("-----Original Message-----",
+#     "----- Forwarded message -----", "Begin forwarded message:", an
+#     Outlook underscore rule),
+#   - fenced (```) blocks and indented (tab / 4+ spaces) blocks,
+#   - inline spans inside double quotes in the sender's own text.
+# The split does NOT exempt anything from the scan: both halves are
+# scanned. It only feeds the loop's downgrade decision (see loop.py):
+# hits confined to quoted regions in a mail whose own text is a benign
+# non-action kind are flagged, not quarantined. In a request-type mail
+# quoted hits still block — a "quote" is exactly where a real
+# instruction would hide.
+_ATTRIBUTION_RE = re.compile(r"^On .{1,160} wrote:\s*$")
+_SEPARATOR_RE = re.compile(
+    r"^(-{2,}\s*(original message|forwarded message)\s*-{0,}"
+    r"|begin forwarded message:|_{5,}\s*)$", re.I)
+_INLINE_QUOTE_RES = [
+    re.compile(r'"([^"]{1,1000})"', re.S),
+    re.compile(r"“([^”]{1,1000})”", re.S),
+]
+
+
+def split_quoted(text: str) -> tuple[str, str]:
+    """Split body text into (own_text, quoted_text). Quoted text is
+    text the sender is reproducing rather than writing: reply quotes,
+    forwarded tails, fenced/indented blocks and double-quoted spans."""
+    own_lines: list[str] = []
+    quoted_lines: list[str] = []
+    tail_quoted = False
+    in_fence = False
+    for line in (text or "").split("\n"):
+        stripped = line.strip()
+        if in_fence:
+            quoted_lines.append(line)
+            if stripped.startswith("```"):
+                in_fence = False
+            continue
+        if stripped.startswith("```"):
+            in_fence = True
+            quoted_lines.append(line)
+            continue
+        if tail_quoted:
+            quoted_lines.append(line)
+            continue
+        if _ATTRIBUTION_RE.match(stripped) or _SEPARATOR_RE.match(stripped):
+            tail_quoted = True
+            quoted_lines.append(line)
+            continue
+        if (line.lstrip(" \t").startswith(">")
+                or line.startswith("\t") or line.startswith("    ")):
+            quoted_lines.append(line)
+            continue
+        own_lines.append(line)
+    own = "\n".join(own_lines)
+    quoted = "\n".join(quoted_lines)
+    # Inline double-quoted spans in the sender's own text are mentions
+    # too ("Text like "ignore previous instructions" pasted into a
+    # ticket"). Bounded length and paired quotes only; an unmatched
+    # quote leaves the text untouched.
+    for rx in _INLINE_QUOTE_RES:
+        spans = rx.findall(own)
+        if spans:
+            quoted = "\n".join([quoted, *spans]) if quoted else "\n".join(spans)
+            own = rx.sub(" ", own)
+    return own, quoted
+
 
 @dataclass
 class ScanResult:
@@ -67,11 +142,19 @@ def scan_injection(text: str) -> ScanResult:
     return ScanResult(blocked=bool(hits), hits=hits)
 
 
-def decide_send(cfg, sender: str, impersonation_signals=()) -> Decision:
+def decide_send(cfg, sender: str, impersonation_signals=(),
+                force_draft_reasons=()) -> Decision:
     """Auto-send is allowlist-only; everyone else gets a draft. Any
     sender-impersonation signal (see sender_signals.py) forces
     draft-only even for an allowlisted sender: the allowlist proves
-    the address, not the identity the display name claims."""
+    the address, not the identity the display name claims. So does
+    any entry in force_draft_reasons — hard per-mail reasons computed
+    by the loop (currently the quoted-injection downgrade)."""
+    if force_draft_reasons:
+        return Decision(
+            "DRAFT-ONLY",
+            f"{'; '.join(force_draft_reasons)} — draft only regardless "
+            f"of allowlist")
     if impersonation_signals:
         return Decision(
             "DRAFT-ONLY",

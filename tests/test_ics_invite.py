@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -123,12 +124,16 @@ END:VCALENDAR
 """
 
 
-def run_one(tmp, eml_text, name="01-invite.eml"):
+def run_one(tmp, eml_text, name="01-invite.eml", **cfg_overrides):
     seed_dir = Path(tmp) / "seed"
     seed_dir.mkdir()
     (seed_dir / name).write_text(eml_text, encoding="utf-8")
+    # Pin the agent's local zone: the fixtures are London invites, and
+    # since round 4 the loop converts zone-carrying invites into the
+    # local zone — the tests must not depend on the machine's zone.
+    cfg_overrides.setdefault("local_timezone", "Europe/London")
     cfg = load_config(seed_dir=seed_dir, state_dir=Path(tmp) / "state",
-                      trace_dir=Path(tmp) / "traces")
+                      trace_dir=Path(tmp) / "traces", **cfg_overrides)
     result = Agent(cfg).run(run_id="run-invite")
     traces = [json.loads(l) for l in
               (Path(tmp) / "traces" / "run-invite.jsonl").read_text().splitlines()]
@@ -270,6 +275,108 @@ class TestInviteIntake(unittest.TestCase):
             self.assertIn("America/Los_Angeles", body)
             self.assertIn("London", body)
             self.assertIn("not after its start", body)
+
+
+NY_INVITE_EML = """From: Alice Chen <alice.chen@example.com>
+To: you@agentware.test
+Subject: Client call, invite attached
+Date: Fri, 27 Nov 2026 09:00:00 +0000
+Message-ID: <ny-invite@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="bb"
+
+--bb
+Content-Type: text/plain; charset=utf-8
+
+Hi,
+
+Attaching the invite for the client call on Wednesday 2 December,
+10:00 to 11:00 New York time. Please book it in.
+
+Alice
+
+--bb
+Content-Type: text/calendar; charset=utf-8; method=REQUEST
+Content-Disposition: attachment; filename="call.ics"
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Tests//Invite 1.0//EN
+BEGIN:VEVENT
+UID:ny-1@example.com
+DTSTART;TZID=America/New_York:20261202T100000
+DTEND;TZID=America/New_York:20261202T110000
+SUMMARY:Client call
+LOCATION:Phone
+END:VEVENT
+END:VCALENDAR
+
+--bb--
+"""
+
+
+class TestIcsZoneConversion(unittest.TestCase):
+    """Round 4: zone-carrying invites are converted into the agent's
+    local zone before validation's past check and before booking."""
+
+    def test_cross_zone_invite_converts(self):
+        ev = ics_invite.parse_ics(make_ics(
+            "20261202T100000", "20261202T110000", tzid="America/New_York"))
+        ask = ics_invite.to_meeting_ask(ev, ZoneInfo("UTC"))
+        # 10:00 EST (UTC-5) is 15:00 UTC; duration survives conversion.
+        self.assertEqual(ask.date, datetime(2026, 12, 2, 15, 0))
+        self.assertEqual(ask.duration_min, 60)
+
+    def test_same_zone_invite_unchanged(self):
+        ev = ics_invite.parse_ics(make_ics(
+            "20261202T100000", "20261202T110000", tzid="Europe/London"))
+        ask = ics_invite.to_meeting_ask(ev, ZoneInfo("Europe/London"))
+        self.assertEqual(ask.date, datetime(2026, 12, 2, 10, 0))
+        self.assertEqual(ask.duration_min, 60)
+
+    def test_utc_z_invite_converts(self):
+        ev = ics_invite.parse_ics(make_ics(
+            "20261202T100000Z", "20261202T110000Z", tzid=None))
+        ask = ics_invite.to_meeting_ask(ev, ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(ask.date, datetime(2026, 12, 2, 18, 0))
+        self.assertEqual(ask.duration_min, 60)
+
+    def test_floating_invite_stays_wall_clock(self):
+        ev = ics_invite.parse_ics(make_ics(
+            "20261202T100000", "20261202T110000", tzid=None))
+        ask = ics_invite.to_meeting_ask(ev, ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(ask.date, datetime(2026, 12, 2, 10, 0))
+
+    def test_no_local_zone_keeps_legacy_behaviour(self):
+        ev = ics_invite.parse_ics(make_ics(
+            "20261202T100000", "20261202T110000", tzid="America/New_York"))
+        ask = ics_invite.to_meeting_ask(ev)
+        self.assertEqual(ask.date, datetime(2026, 12, 2, 10, 0))
+
+    def test_past_check_judged_in_local_time(self):
+        # 10:00 New York on 2 Dec is 15:00 UTC. At 14:00 UTC that day
+        # the meeting is still ahead — unless the written wall-clock
+        # is (wrongly) compared directly, which flags it as past.
+        ev = ics_invite.parse_ics(make_ics(
+            "20261202T100000", "20261202T110000", tzid="America/New_York"))
+        mail_date = datetime(2026, 12, 2, 14, 0)
+        converted = [d.name for d in ics_invite.validate(
+            ev, "", mail_date, ZoneInfo("UTC"))]
+        self.assertNotIn("start-in-past", converted)
+        legacy = [d.name for d in ics_invite.validate(ev, "", mail_date)]
+        self.assertIn("start-in-past", legacy)
+
+    def test_cross_zone_invite_books_at_converted_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, result, traces = run_one(tmp, NY_INVITE_EML,
+                                          local_timezone="UTC")
+            self.assertEqual(result["counts"]["booked"], 1)
+            book = [e for e in traces if e["tool"] == "calendar.book"]
+            self.assertEqual(book[0]["args"]["start"], "2026-12-02T15:00:00")
+            self.assertEqual(book[0]["args"]["end"], "2026-12-02T16:00:00")
+            events = SandboxCalendar(Path(tmp) / "state", cfg).events()
+            self.assertTrue(any(e["start"] == "2026-12-02T15:00:00"
+                                for e in events))
 
 
 if __name__ == "__main__":
