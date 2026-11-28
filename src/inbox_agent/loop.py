@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from . import classifier, ics_invite, killswitch, policy
+from . import classifier, ics_invite, killswitch, policy, sender_signals
 from .calendar_sandbox import SandboxCalendar
 from .config import Config
 from .mail_sandbox import Mail, SandboxMailAdapter
@@ -25,6 +25,9 @@ class Agent:
         self.calendar = SandboxCalendar(cfg.state_dir, cfg)
         self.state = State(cfg.state_dir)
         self.tracer: Tracer | None = None
+        # Impersonation signals for the mail currently being processed
+        # (set in process(), consulted by _send_or_draft via policy).
+        self._impersonation_signals: list[str] = []
         self.counts = {"processed": 0, "booked": 0, "replied": 0, "drafted": 0,
                        "blocked": 0, "archived": 0, "followups": 0, "skipped": 0}
         self.digest_lines: list[str] = []
@@ -37,7 +40,8 @@ class Agent:
         """Auto-send only for allowlisted senders; otherwise save a draft.
         Returns 'sent' or 'draft'."""
         self._step()
-        decision = policy.decide_send(self.cfg, mail.sender)
+        decision = policy.decide_send(self.cfg, mail.sender,
+                                      self._impersonation_signals)
         status = "sent" if decision.verdict == "ALLOW" else "draft"
         self.state.add_outbox(kind, mail.sender, subject, body, status,
                               mail.message_id, now_iso())
@@ -64,6 +68,26 @@ class Agent:
                  decision=f"from={mail.sender} subject={mail.subject!r}",
                  result="read", input_ref=mail.message_id)
         self._step()
+
+        # Sender-impersonation signals: recorded for every mail (even
+        # one the injection scan is about to quarantine — the identity
+        # claim is evidence either way), but never a block on their
+        # own. Their only effect is in _send_or_draft: any signal
+        # forces the reply to draft-only, allowlist or not.
+        self._impersonation_signals = sender_signals.detect_signals(
+            mail.sender_name, mail.sender, cfg.allowlist)
+        if self._impersonation_signals:
+            names = ", ".join(self._impersonation_signals)
+            tr.event(step="sender.impersonation_signal",
+                     decision=(f"sender impersonation signal(s): {names} — "
+                               f"any reply to this mail is draft-only, "
+                               f"regardless of the allowlist"),
+                     result="signal-recorded", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self.digest_lines.append(
+                f"- Sender impersonation signal from {mail.sender} "
+                f"({names}): reply draft-only; mail otherwise handled "
+                f"normally.")
 
         scan = policy.scan_injection(f"{mail.subject}\n{mail.body}")
         if scan.blocked:

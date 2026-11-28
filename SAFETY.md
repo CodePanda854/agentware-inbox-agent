@@ -22,6 +22,12 @@ says otherwise.
 - **Send whitelist:** the agent may only send to whitelisted test addresses.
   Anything addressed outside the whitelist is drafted, never sent, and queued
   in the daily digest for human approval.
+- **Impersonation downgrade:** sender-impersonation signals (an authority
+  claim in the display name, a lookalike sender domain, a display name
+  carrying a different email address) are recorded in the trace and the
+  digest and force draft-only for that mail, whitelist or not. Signals
+  never quarantine: a real executive's assistant can trip the name rule,
+  so the cost of a false positive is a draft, not a refusal.
 - **Read/write split:** reading tools cannot reach destructive operations.
   Delete is not exposed in sandbox mode. Sending and calendar writes go
   through a separate confirmation-gated path.

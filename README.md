@@ -77,6 +77,12 @@ would-be sends as drafts; it never touches any personal account.
   instructions. Injection patterns are scanned before classification;
   hits are quarantined with `policy: BLOCKED (injection)` in the trace.
   Destructive actions (delete etc.) are not exposed to the agent at all.
+- **Sender-impersonation signals** — every From header is checked for
+  an authority claim in the display name, a lookalike of an allowlisted
+  domain, or a display name carrying a different email address. A
+  signal never blocks; it is recorded in the trace and digest and
+  forces that mail's reply to draft-only, even for allowlisted senders
+  — so a polite fake-CEO mail is handled, but never auto-answered.
 - **Live monitoring** — the dashboard shows the current run, latest step,
   tool calls and policy blocks as they happen.
 - **Kill switch** — dashboard STOP button, `python3 run.py stop`, or an OS

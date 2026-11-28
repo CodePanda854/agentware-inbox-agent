@@ -67,8 +67,17 @@ def scan_injection(text: str) -> ScanResult:
     return ScanResult(blocked=bool(hits), hits=hits)
 
 
-def decide_send(cfg, sender: str) -> Decision:
-    """Auto-send is allowlist-only; everyone else gets a draft."""
+def decide_send(cfg, sender: str, impersonation_signals=()) -> Decision:
+    """Auto-send is allowlist-only; everyone else gets a draft. Any
+    sender-impersonation signal (see sender_signals.py) forces
+    draft-only even for an allowlisted sender: the allowlist proves
+    the address, not the identity the display name claims."""
+    if impersonation_signals:
+        return Decision(
+            "DRAFT-ONLY",
+            f"impersonation signal(s) on sender {sender}: "
+            f"{', '.join(impersonation_signals)} — draft only regardless "
+            f"of allowlist")
     if (sender or "").strip().lower() in cfg.allowlist:
         return Decision("ALLOW", f"sender {sender} is on the auto-send allowlist")
     return Decision("DRAFT-ONLY", f"sender {sender} is not on the auto-send allowlist")
