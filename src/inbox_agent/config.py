@@ -57,7 +57,28 @@ class Config:
         return self.state_dir / "agent.db"
 
 
+def load_dotenv(path: Path | None = None) -> None:
+    """Minimal stdlib .env loader: KEY=VALUE lines, '#' comments and
+    blank lines ignored, surrounding quotes stripped. Variables already
+    present in the environment always win — the file only fills gaps."""
+    env_path = path if path is not None else REPO_ROOT / ".env"
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def load_config(**overrides) -> Config:
+    load_dotenv()
     cfg = Config()
     env_allow = os.environ.get("AGENT_ALLOWLIST", "")
     if env_allow.strip():
