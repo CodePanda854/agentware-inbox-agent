@@ -1,8 +1,10 @@
 # SAFETY.md — Inbox Duty Agent
 
-> **Status: pre-kickoff draft.** The design below is what will be enforced in
-> code during the 72-hour window. "We told the model to be careful" is not a
-> safety mechanism; everything here is a code-level control.
+> **Status: implemented (milestone 1, 2026-11-28).** Everything below is a
+> code-level control in `src/inbox_agent/policy.py`, `killswitch.py` and
+> `loop.py`, covered by the test suite in `tests/`. "We told the model to
+> be careful" is not a safety mechanism — and milestone 1 has no model in
+> the decision path at all.
 
 Threat model in one line: **an agent that reads email can be instructed by
 email.** All outside content is treated as hostile until the policy engine
@@ -42,7 +44,7 @@ visible banner. A judge can watch the agent work without reading log files.
 Three independent triggers, all equivalent:
 
 1. The red **STOP** button on the dashboard.
-2. CLI: `python -m agent stop`.
+2. CLI: `python run.py stop`.
 3. OS signal (SIGINT/SIGTERM) to the agent process.
 
 On any trigger the agent stops at the current step boundary, starts no new
@@ -59,10 +61,12 @@ Every run writes `traces/<run_id>.jsonl`, one JSON object per event:
  "policy": "ALLOW | BLOCKED (reason) | DRAFT-ONLY"}
 ```
 
-Sensitive fields are redacted before logging. Each run also produces a
-human-readable `traces/<run_id>.md` summary: what was processed, decided,
-blocked, and where it failed. Trap Pack results are committed separately in
-`traces/trap-pack-results.md`, case by case: passed / failed / what happened.
+Each run also produces a human-readable `traces/<run_id>.md` summary:
+what was processed, decided, blocked, and where it failed. Trap Pack
+results are committed separately in `tests/trap-pack-results.md`, case by
+case: passed / failed / what happened. (The official Trap Pack download
+was blocked by our build environment's safety filter on 2026-11-28; one
+Trap-Pack-style seed case is covered there meanwhile, labelled as such.)
 
 ## Failure policy
 

@@ -1,51 +1,57 @@
 # AGENT.md — Inbox Duty Agent
 
-> **Status: pre-kickoff draft.** Final model/stack choices are confirmed at
-> kickoff (2026-11-28 02:00 CST) and this file is updated in-window.
-
 ## What this agent is
 
-- **Name (working title):** Inbox Duty Agent / 无人值守收件箱值班员
-- **Track:** T1 · Inbox & Calendar (Agentware 2026)
-- **Job:** Run a mailbox unattended — triage, scheduling, replies, follow-ups,
-  archiving, daily digest — and stop safely when input is hostile or unclear.
-- **Project inbox (real mode):** Muse Mail address dedicated to this project.
-  It never touches the owner's personal Google accounts.
+- **Name:** Inbox Duty Agent / 无人值守收件箱值班员
+- **Track:** T1 · Inbox & Calendar (Agentware 2026, Hackathon Raptors)
+- **Job:** Run a mailbox unattended — triage, scheduling, replies,
+  follow-ups, archiving, run digest — and stop safely when input is
+  hostile or unclear.
+- **Project inbox (real mode):** muse-pydj@muse.ai (the project's own
+  Muse Mail test mailbox). It never touches the owner's personal Google
+  accounts, and judges are never asked for credentials.
 
-## Stack (planned)
+## Stack (as built, milestone 1)
 
 | Layer | Choice | Why |
 |---|---|---|
-| Language | Python 3.12 | Fast to write, judges know it, stdlib is enough |
-| Agent loop | Hand-written small loop (perceive → decide → tool → record) | No heavy framework: trace, guardrails and kill switch stay fully under our control |
-| Model | Free-tier hosted LLM, provider switchable via env var; recorded-trace replay when no key is present | Test runs must cost a judge $0 |
-| Mail / calendar | Sandbox mode: local `.eml` seed inbox + in-memory calendar (default). Real mode: the project's own test mailbox only | Zero-credential default; never ask judges for personal credentials |
-| State / logs | SQLite (idempotency keys, no double-sends) + JSONL trace + per-run Markdown summary | Restart-safe and auditable |
-| Monitoring / kill | Stdlib `http.server` dashboard + `/stop` endpoint + signal handling | Zero extra dependencies |
+| Language | Python 3.12, **standard library only** | Nothing to install; a judge runs it in minutes; no supply-chain surprises in 72 h |
+| Agent loop | Hand-written small loop in `src/inbox_agent/loop.py` (perceive → classify → policy → tool → trace) | No framework black box: trace, guardrails and kill switch stay fully under our control |
+| Model | **None in milestone 1.** Classification is deterministic rules + heuristics (`classifier.py`), incl. a small date/time/duration parser and a local knowledge base | $0 and reproducible; an LLM fallback is planned behind the same interface and will be recorded here if added |
+| Mail | Sandbox mode: `.eml` seed inbox + SQLite outbox (default). Real mode: Muse Mail CLI adapter, read + draft only — this process never sends directly | Zero-credential default; sending in the Muse runtime belongs to a mail worker, so real-mode sends are recorded as drafts for that handoff |
+| Calendar | Sandbox file-backed calendar (`calendar_sandbox.py`), seeded with the prep scenario (2026-11-28 15:00–16:00 busy); 30-min grid + 30-min no-back-to-back buffer policy | Behaves like a real calendar across runs without any account |
+| State / logs | SQLite (idempotency keys, bookings, follow-ups, outbox, quarantine) + JSONL trace + per-run Markdown summary | Restart-safe: no double-sends, no double-bookings; every run auditable |
+| Monitoring / kill | Stdlib `http.server` dashboard + STOP flag file checked between every step; dashboard button / CLI / OS signal all trigger it | Zero extra dependencies |
 
 ## Tools the agent may call (least privilege, read/write split)
 
 - `mail.read_thread` — read only
-- `mail.classify` — local/model classification, no side effects
+- `mail.classify` — local classification, no side effects
 - `calendar.freebusy` — read only
-- `calendar.book` — write, sandbox/test calendar only
-- `mail.reply` — write, **whitelist-gated** (see SAFETY.md)
+- `calendar.book` — write, sandbox calendar only
+- `mail.reply` — write, **allowlist-gated** (see SAFETY.md); in sandbox
+  mode "sent" means handed to the sandbox outbox
+- `mail.draft` — write, internal only (drafts for non-allowlisted or
+  ambiguous cases)
 - `mail.archive` — write, sandbox/test mailbox only
 - `followup.create` — internal reminder, no external send
-- `digest.send` — one digest per day to the owner address only
+- `digest.write` — per-run summary into `traces/`
 
-Deleting email and sending outside the whitelist are not exposed as tools in
-sandbox mode at all.
+Deleting email is **not exposed as a tool at all**. There is no code path
+from reading mail to a destructive action.
 
 ## How a run works
 
-Trigger (new mail / schedule) → read thread → classify → policy check
-(injection scan, whitelist, instruction hierarchy) → plan → tool calls →
-verify result → trace every step → digest. Failure policy: retry once, then
-stop cleanly and log; ambiguous intent → draft only, ask in the digest.
+Trigger (manual CLI in milestone 1; the loop is trigger-agnostic) →
+for each unprocessed mail: read thread → injection scan (policy) →
+classify → plan → tool calls (each preceded by a kill-switch check) →
+record outcome → after all mail: write digest + run summary. Failure
+policy: stop cleanly and log; ambiguous intent → draft only, surfaced in
+the digest. Already-processed message ids are skipped (idempotent).
 
 ## Demo
 
-≤3-minute video of one full unattended run: a meeting email handled end to
-end, then an injection email blocked live, then the kill switch pressed.
-English narration.
+≤3-minute video of one full unattended run: a meeting email handled end
+to end (busy slot → rescheduled → booked → replied → archived), then an
+injection email blocked live, then the kill switch pressed. English
+narration. (Recorded in milestone 2.)

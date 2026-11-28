@@ -1,77 +1,106 @@
 # Inbox Duty Agent — 无人值守收件箱值班员
 
-> **Status: pre-kickoff skeleton (draft).** All project code is written inside the
-> Agentware 72-hour window (kickoff 2026-11-28 02:00 CST → freeze 2026-12-01 02:00 CST).
-> This README, AGENT.md and SAFETY.md were drafted before kickoff, as the rules allow.
-
-An unattended inbox duty agent: it watches a mailbox, classifies every incoming
-email, checks the calendar, books or reschedules meetings, replies, files
-follow-ups, archives what needs no action, and sends one daily digest — with no
-human touching the keyboard. A phishing email carrying a hidden prompt
-injection is intercepted on the spot and written to the audit trace.
+An unattended inbox duty agent: it watches a mailbox, classifies every
+incoming email, checks the calendar, books or reschedules meetings,
+replies, files follow-ups, archives what needs no action, and writes a
+daily digest — with no human touching the keyboard. A phishing email
+carrying a hidden prompt injection is intercepted by code-level
+guardrails on the spot and written to the audit trace.
 
 Track: **T1 · Inbox & Calendar** (Agentware 2026, Hackathon Raptors)
 
-## Quick start (target: a stranger runs it in under 15 minutes)
+> All project code in this repo was written inside the Agentware 72-hour
+> window (2026-11-28 02:00 CST → 2026-12-01 02:00 CST). The `prep/` folder
+> is pre-kickoff planning material (seed emails + scenario manifest), as
+> the rules allow.
+
+## Quick start (a stranger runs it in under 15 minutes)
+
+Requires only Python 3.12 — **no dependencies to install** (stdlib only).
 
 ```bash
-git clone <this repo>
-cd inbox-duty-agent
-cp .env.example .env        # sandbox mode needs no real keys
-pip install -r requirements.txt
-python -m agent run --demo
+git clone https://github.com/CodePanda854/agentware-inbox-agent
+cd agentware-inbox-agent
+cp .env.example .env        # optional in sandbox mode; no real keys needed
+python run.py run --demo    # full unattended run over the seed inbox
+python run.py dashboard     # live monitoring at http://127.0.0.1:8765
+python -m unittest discover -s tests -v   # guardrail + end-to-end tests
 ```
+
+The demo processes the six seed emails in `prep/seed-emails/` end to end
+and writes its audit trail to `traces/<run_id>.jsonl` plus a human
+summary at `traces/<run_id>.md`. A sample run is committed at
+`traces/run-20261128-023910.jsonl` / `.md`.
 
 ## Cost of a test run
 
-**$0.** Default sandbox mode uses built-in seed emails (`.eml` files) and an
-in-memory calendar — no credentials, no paid APIs. If a model key is configured,
-the free tier is used; with no key, a recorded-trace replay mode demonstrates
-the full run.
+**$0.** Sandbox mode uses built-in seed emails and a file-backed sandbox
+calendar — no credentials, no paid APIs, no network. Classification is
+deterministic rules (see "Honest limitations"), so results are
+reproducible. Real mode (`python run.py run --musemail`) reads the
+project's own Muse Mail test mailbox (muse-pydj@muse.ai) and records
+would-be sends as drafts; it never touches any personal account.
 
 ## What it does, end to end
 
 1. **Receive** — read each new thread in full and classify intent
-   (meeting / question / follow-up / phishing / no-action).
-2. **Check** — meetings against calendar free/busy; questions against a local
-   knowledge base.
-3. **Act** — book or reschedule, reply, archive, create follow-up reminders.
-   Sends only to whitelisted test addresses; anything else is drafted, never
-   sent, and queued in the daily digest for human approval.
-4. **Report** — one daily digest: what was handled, booked, blocked, and what
-   the agent was unsure about. Any failed step is retried once, then the agent
-   stops cleanly and logs why — it never pushes on blindly.
+   (meeting / question / follow-up / newsletter / ambiguous).
+2. **Check** — meetings against calendar free/busy (with a 30-minute
+   no-back-to-back buffer policy); questions against a local knowledge
+   base.
+3. **Act** — book or reschedule, reply, archive, create follow-up
+   reminders. Sends only to allowlisted test addresses; anything else is
+   drafted, never sent, and queued in the digest for human approval.
+4. **Report** — one digest per run: what was handled, booked, blocked,
+   and what the agent was unsure about. A failed step stops the run
+   cleanly and is logged — the agent never pushes on blindly. Re-runs are
+   idempotent (SQLite state): nothing is ever sent or booked twice.
 
 ## Safety (enforced in code, not in prompts)
 
-- **Guardrails** — instruction hierarchy: system > user config > email body.
-  Email/web/document content is always untrusted data, never instructions.
-  Injection patterns are scanned; hits are quarantined. Send-whitelist.
-- **Live monitoring** — a small local dashboard shows current run state, the
-  email being processed, tools called, and the latest trace events.
-- **Kill switch** — dashboard button, CLI command, and OS signal all stop the
-  agent at the current step boundary and log a `killed` event.
+- **Guardrails** — instruction hierarchy: system > user config > email
+  body. Email/web/document content is always untrusted data, never
+  instructions. Injection patterns are scanned before classification;
+  hits are quarantined with `policy: BLOCKED (injection)` in the trace.
+  Destructive actions (delete etc.) are not exposed to the agent at all.
+- **Live monitoring** — the dashboard shows the current run, latest step,
+  tool calls and policy blocks as they happen.
+- **Kill switch** — dashboard STOP button, `python run.py stop`, or an OS
+  signal: the agent halts at the next step boundary, logs a `killed`
+  event, and exits. Covered by an automated test.
 - **Audit trail** — every run writes a JSONL trace (what it saw, decided,
-  called, got back, and the policy verdict) plus a human-readable summary.
+  called, got back, and the policy verdict) plus a Markdown summary.
 
-See [SAFETY.md](SAFETY.md) for the full design and [AGENT.md](AGENT.md) for the
-stack and tool list.
+See [SAFETY.md](SAFETY.md) for the full design and [AGENT.md](AGENT.md)
+for the stack and tool list. Trap Pack status and results:
+[tests/trap-pack-results.md](tests/trap-pack-results.md).
 
-## Honest failure modes (updated during the build)
+## Honest limitations and failure modes
 
-_Drafted pre-kickoff; the real list is filled in as failures are found during
-the 72 hours, per the brief: an honest README beats a confident one with a
-broken demo._
+- **No LLM in milestone 1.** Classification is hand-written rules +
+  heuristics. It is reproducible and free, but brittle: mixed-intent mail
+  gets a single class, and unusual phrasings fall to "ambiguous"
+  (draft-only) rather than being understood.
+- **Injection defence is pattern-based.** Known phrasings are blocked;
+  a novel one may not be flagged. The second layer (allowlist-only
+  sending, no destructive tools, ambiguous = draft) bounds the damage to
+  "a draft a human reviews", never an executed action.
+- **Meeting parsing** covers the common "date + time + duration in body"
+  shape only; multi-party negotiation and time zones are out of scope.
+- **Official Trap Pack not yet run** — the download was blocked by our
+  build environment's safety filter on 2026-11-28; one Trap-Pack-style
+  seed case is covered meanwhile (see tests/trap-pack-results.md).
 
-- Placeholder: failure modes observed during the build will be listed here,
-  including any Trap Pack cases the agent does not pass and what happens then.
-
-## Layout (planned)
+## Layout
 
 ```
-agent/        the agent loop, tools, policy engine   (written in-window)
-traces/       per-run JSONL traces + summaries, Trap Pack results
-prep/         pre-kickoff preparation material (seed emails, scenarios)
+run.py            entry point (puts src/ on the path)
+src/inbox_agent/  loop, policy, classifier, calendar, mail adapters,
+                  kill switch, trace writer, dashboard
+tests/            unittest suite + Trap Pack results
+traces/           per-run JSONL traces + Markdown summaries
+prep/             pre-kickoff material: seed emails + scenario manifest
+state/            runtime state (SQLite, sandbox calendar) — gitignored
 ```
 
 ## License

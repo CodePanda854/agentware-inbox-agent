@@ -17,3 +17,6 @@ agent-state/
 .DS_Store
 .idea/
 .vscode/
+
+# Agent runtime state (db, sandbox calendar, STOP flag)
+state/
