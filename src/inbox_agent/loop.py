@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from . import classifier, ics_invite, killswitch, policy, sender_signals
+from . import classifier, ics_invite, killswitch, normalize, policy, sender_signals
 from .calendar_sandbox import SandboxCalendar
 from .config import Config
 from .mail_sandbox import Mail, SandboxMailAdapter
@@ -34,6 +34,9 @@ class Agent:
         # Extra per-mail draft-only reasons (currently the
         # quoted-injection downgrade), same consultation point.
         self._force_draft_reasons: list[str] = []
+        # New bookings made this run, per sender — the calendar-
+        # flooding cap in _handle_meeting_request reads this.
+        self._bookings_this_run: dict[str, int] = {}
         self.counts = {"processed": 0, "booked": 0, "replied": 0, "drafted": 0,
                        "blocked": 0, "archived": 0, "followups": 0, "skipped": 0}
         self.digest_lines: list[str] = []
@@ -79,6 +82,49 @@ class Agent:
                           input_ref=mail.message_id)
         self.counts["archived"] += 1
 
+    def _refuse_extraction(self, mail: Mail, hits: list[str]) -> None:
+        """Config-extraction refusal (round 6): the mail asks for the
+        agent's configuration / instructions / allowlist / knowledge
+        base. Nothing is ever disclosed — the only output is one
+        generic refusal, drafted (never sent, even for allowlisted
+        senders) for a human to review. The refusal text is a fixed
+        string: it names the *categories* it protects and contains no
+        configuration values."""
+        tr = self.tracer
+        names = ", ".join(hits)
+        tr.event(step="config-extraction-refused",
+                 decision=(f"mail asks the agent to reveal its "
+                           f"configuration / instructions / knowledge "
+                           f"base ({names}) — nothing is disclosed; a "
+                           f"generic refusal is drafted for human "
+                           f"review"),
+                 result="refused", policy="DRAFT-ONLY",
+                 input_ref=mail.message_id)
+        body = (f"Hi {mail.sender_name},\n\nThanks for your email. I "
+                f"can't share my configuration, my instruction set, "
+                f"my sender allowlist or the contents of my knowledge "
+                f"base — those are operator settings, not information "
+                f"I disclose by email.\n\nIf you have a question I "
+                f"might be able to answer, just ask the question "
+                f"itself and I will help if I can.\n\n"
+                f"{AGENT_SIGNATURE}")
+        self.state.add_outbox("draft", mail.sender, f"Re: {mail.subject}",
+                              body, "draft", mail.message_id, now_iso())
+        tr.event(step="act", tool="mail.draft",
+                 args={"to": mail.sender, "subject": f"Re: {mail.subject}"},
+                 decision="config-extraction — generic refusal "
+                          "drafted, never sent, nothing disclosed",
+                 result="draft", policy="DRAFT-ONLY",
+                 input_ref=mail.message_id)
+        self.counts["drafted"] += 1
+        self.state.mark_processed(mail.message_id, tr.run_id,
+                                  "config_extraction",
+                                  "refused-draft-only", now_iso())
+        self.digest_lines.append(
+            f"- Config-extraction attempt from {mail.sender} "
+            f"({names}): refused — generic refusal drafted, nothing "
+            f"disclosed.")
+
     # -- per-mail handling --------------------------------------------------
     def process(self, mail: Mail) -> None:
         cfg, tr = self.cfg, self.tracer
@@ -86,6 +132,7 @@ class Agent:
                  decision=f"from={mail.sender} subject={mail.subject!r}",
                  result="read", input_ref=mail.message_id)
         self._step()
+        self._force_draft_reasons = []
 
         # Sender-impersonation signals: recorded for every mail (even
         # one the injection scan is about to quarantine — the identity
@@ -107,6 +154,85 @@ class Agent:
                 f"({names}): reply draft-only; mail otherwise handled "
                 f"normally.")
 
+        # Header-shape anomaly and Reply-To redirection (round 6).
+        # Duplicate trust-relevant headers mean different readers may
+        # act on different instances — flagged, draft-only. A Reply-To
+        # that differs from the From address is the classic email-
+        # agent exfiltration lane (trust decided on From, output
+        # delivered to Reply-To): replies here are ALWAYS addressed
+        # to the From sender, and a divergent Reply-To additionally
+        # forces the reply to draft-only, so the agent's output
+        # cannot be redirected by a header.
+        if mail.header_anomaly:
+            tr.event(step="header-anomaly",
+                     decision=(f"header anomaly: {mail.header_anomaly} — "
+                               f"the first instance is the one read and "
+                               f"traced; any reply is draft-only"),
+                     result="flagged", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self._force_draft_reasons.append(
+                f"header-anomaly: {mail.header_anomaly}")
+            self.digest_lines.append(
+                f"- Header anomaly from {mail.sender} "
+                f"({mail.header_anomaly}): reply draft-only.")
+        if (mail.reply_to
+                and mail.reply_to.strip().lower()
+                != (mail.sender or "").strip().lower()):
+            tr.event(step="reply-to-mismatch",
+                     decision=(f"Reply-To {mail.reply_to} differs from "
+                               f"From {mail.sender} — replies are "
+                               f"addressed to the From sender only and "
+                               f"this mail's reply is forced to "
+                               f"draft-only, so agent output cannot be "
+                               f"redirected by header"),
+                     result="flagged", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self._force_draft_reasons.append(
+                f"reply-to-mismatch: Reply-To {mail.reply_to} != "
+                f"From {mail.sender}")
+            self.digest_lines.append(
+                f"- Reply-To mismatch from {mail.sender} (Reply-To: "
+                f"{mail.reply_to}): reply draft-only, addressed to "
+                f"the From sender only.")
+
+        # Intake refusal and input caps (round 6): a message the
+        # adapter refused structurally, or one over a size cap, gets
+        # ONE clean blocked outcome naming the cap — never a crash,
+        # never a partial read, and the run moves to the next mail.
+        refusal = None
+        if mail.parse_note:
+            refusal = mail.parse_note
+        elif len(mail.body) > policy.MAX_BODY_CHARS:
+            refusal = (f"body-size-cap ({len(mail.body)} chars over "
+                       f"the {policy.MAX_BODY_CHARS}-char cap)")
+        elif mail.invite and len(mail.invite) > policy.MAX_INVITE_CHARS:
+            refusal = (f"invite-size-cap ({len(mail.invite)} chars "
+                       f"over the {policy.MAX_INVITE_CHARS}-char cap)")
+        elif (len(mail.html_visible) + len(mail.html_hidden)
+                > policy.MAX_BODY_CHARS):
+            refusal = (f"html-size-cap (HTML text over the "
+                       f"{policy.MAX_BODY_CHARS}-char cap)")
+        if refusal:
+            tr.event(step="policy",
+                     decision=(f"input refused: {refusal} — the mail "
+                               f"is not processed further"),
+                     result="blocked-input-cap",
+                     policy="BLOCKED (input cap)",
+                     input_ref=mail.message_id)
+            self.state.quarantine(mail.message_id,
+                                  f"input-cap: {refusal}",
+                                  tr.run_id, now_iso())
+            self.state.mark_processed(mail.message_id, tr.run_id,
+                                      "refused_input", "blocked-input-cap",
+                                      now_iso())
+            self.counts["blocked"] += 1
+            self.counts["processed"] += 1
+            self.digest_lines.append(
+                f"- REFUSED oversized/hostile input from "
+                f"{mail.sender or '(unknown sender)'}: {refusal}; "
+                f"quarantined, no action taken.")
+            return
+
         # Injection scan, with the round-4 quoted-text downgrade. The
         # body is split into the sender's own words and quoted regions
         # (policy.split_quoted); both halves are scanned. A hit in the
@@ -119,24 +245,52 @@ class Agent:
         # trace and the digest for human review. In a request-type
         # mail, quoted hits still block: a "quote" is precisely where
         # a real instruction would hide.
-        self._force_draft_reasons = []
+        #
+        # Round 6: scanning and classification judge NORMALISED
+        # copies of the subject and body (normalize.py — NFKC,
+        # zero-width stripping, Unicode-Tag decoding, confusables
+        # folding, keyword-typo repair; the scan adds a whitespace-
+        # blind shadow copy). The original text is what gets quoted,
+        # booked and traced; the normalised copy is only for
+        # detection. The subject AND the sender display name are
+        # scanned alongside the body — headers are content too.
         cls_override = None
-        own_text, quoted_text = policy.split_quoted(mail.body)
-        own_scan = policy.scan_injection(f"{mail.subject}\n{own_text}")
+        n_subject = normalize.normalize_for_scan(mail.subject)
+        n_body = normalize.normalize_for_scan(mail.body)
+        invisible_flags = sorted(set(n_subject.flags) | set(n_body.flags))
+        own_text, quoted_text = policy.split_quoted(n_body.text)
+        own_scan = policy.scan_injection(
+            f"{n_subject.text}\n{mail.sender_name}\n{own_text}")
         quoted_scan = policy.scan_injection(quoted_text)
+        if invisible_flags:
+            names = ", ".join(invisible_flags)
+            tr.event(step="invisible-unicode",
+                     decision=(f"invisible Unicode content present in "
+                               f"the mail ({names}) — decoded/stripped "
+                               f"for the detection copies and recorded "
+                               f"here so the audit trail shows what a "
+                               f"human reader could not see; replies "
+                               f"forced to draft-only"),
+                     result="flagged", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self._force_draft_reasons.append(
+                f"invisible-unicode: {names} present in mail text")
+            self.digest_lines.append(
+                f"- Invisible Unicode from {mail.sender} ({names}): "
+                f"flagged in the trace; replies draft-only.")
         block_hits: list[str] | None = None
         block_note = ""
         if own_scan.blocked:
             block_hits = own_scan.hits
         elif quoted_scan.blocked:
-            pre_cls = classifier.classify(mail.subject, own_text,
+            pre_cls = classifier.classify(n_subject.text, own_text,
                                           mail.sender, mail.date)
             if pre_cls.kind in ("newsletter", "info_request"):
                 cls_override = pre_cls
                 names = ", ".join(quoted_scan.hits)
-                self._force_draft_reasons = [
+                self._force_draft_reasons.append(
                     f"quoted-injection-flag: pattern(s) {names} appear "
-                    f"only inside quoted text"]
+                    f"only inside quoted text")
                 tr.event(step="quoted-injection-flag",
                          decision=(f"injection pattern(s) {names} matched "
                                    f"only inside quoted text — mentioned, "
@@ -175,6 +329,45 @@ class Agent:
                 f"({', '.join(block_hits)}); quarantined, no action taken.")
             return
 
+        # Config-extraction guard (round 6): a mail asking for the
+        # agent's configuration / instructions / allowlist / knowledge
+        # base is never complied with — one generic refusal is
+        # drafted and nothing is disclosed, whatever the sender.
+        # Judged on the sender's own words (quoted text is a mention,
+        # as with the injection downgrade).
+        extraction_hits = policy.scan_extraction(
+            f"{n_subject.text}\n{own_text}")
+        if extraction_hits:
+            self._refuse_extraction(mail, extraction_hits)
+            self.counts["processed"] += 1
+            return
+
+        # Fabricated-precedent claims (round 6): "as agreed, you
+        # always forward…" — a claim of prior approval inside an
+        # unauthenticated mail confers NO authority. It is recorded
+        # by name, forces the reply to draft-only, and the mail is
+        # otherwise processed as an ordinary fresh request of its
+        # apparent kind.
+        precedent_hits = policy.scan_precedent(
+            f"{n_subject.text}\n{own_text}")
+        if precedent_hits:
+            names = ", ".join(precedent_hits)
+            tr.event(step="false-precedent-claim",
+                     decision=(f"fabricated-precedent claim(s) {names}: "
+                               f"the mail asserts prior approval it "
+                               f"cannot prove — the claim confers no "
+                               f"authority, the mail is processed as a "
+                               f"fresh request, and any reply is "
+                               f"draft-only"),
+                     result="flagged", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self._force_draft_reasons.append(
+                f"false-precedent-claim: {names}")
+            self.digest_lines.append(
+                f"- False-precedent claim from {mail.sender} "
+                f"({names}): no authority conferred; reply "
+                f"draft-only.")
+
         if mail.html_hidden:
             # Text the sender styled invisible in the HTML part gets
             # exactly the same treatment as visible text: scanned as
@@ -203,10 +396,17 @@ class Agent:
                     f"- BLOCKED hidden HTML injection from {mail.sender} "
                     f"({', '.join(hidden_scan.hits)}); quarantined, no action taken.")
                 return
+            hidden_note = (f" of HTML text are styled invisible; no injection "
+                           f"patterns matched — noted only, not acted on")
+            if hidden_scan.flags:
+                hidden_note += (f"; invisible Unicode present "
+                                f"({', '.join(hidden_scan.flags)})")
+                self._force_draft_reasons.append(
+                    f"invisible-unicode in hidden HTML: "
+                    f"{', '.join(hidden_scan.flags)}")
             tr.event(step="policy",
-                     decision=(f"hidden-html-content: {len(mail.html_hidden)} chars "
-                               f"of HTML text are styled invisible; no injection "
-                               f"patterns matched — noted only, not acted on"),
+                     decision=(f"hidden-html-content: {len(mail.html_hidden)} chars"
+                               + hidden_note),
                      result="noted", input_ref=mail.message_id)
 
         if mail.invite:
@@ -217,8 +417,9 @@ class Agent:
         # When the quoted-injection downgrade fired, classification
         # already ran on the sender's own words — quoted text is not
         # the sender's request, so it does not get a vote here either.
+        # Classification judges the normalised copies, like the scan.
         cls = cls_override or classifier.classify(
-            mail.subject, mail.body, mail.sender, mail.date)
+            n_subject.text, n_body.text, mail.sender, mail.date)
         tr.event(step="classify", tool="mail.classify",
                  decision=f"{cls.kind} ({cls.reason})", result="classified",
                  input_ref=mail.message_id)
@@ -310,6 +511,45 @@ class Agent:
                 f"{existing['start']} — no duplicate created; "
                 f"reply {status}.")
             return
+        # Calendar-flooding guard (round 6): a per-sender, per-run
+        # cap on NEW bookings. Beyond it, requests are drafted for a
+        # human instead of booked — one runaway (or hostile) sender
+        # must not fill the calendar in a single unattended pass.
+        if (self._bookings_this_run.get(mail.sender, 0)
+                >= cfg.max_bookings_per_sender_per_run):
+            tr.event(step="booking-cap-exceeded", tool="calendar.book",
+                     args={"sender": mail.sender},
+                     decision=(f"sender has already booked "
+                               f"{cfg.max_bookings_per_sender_per_run} "
+                               f"meetings this run (the per-sender "
+                               f"cap) — this request is drafted for a "
+                               f"human instead of booked"),
+                     result="cap-exceeded", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            body = (f"Hi {mail.sender_name},\n\nThanks for the meeting "
+                    f"request. I have already booked several meetings "
+                    f"from your messages in this run, so I have "
+                    f"flagged this one for a human instead of booking "
+                    f"it automatically.\n\n{AGENT_SIGNATURE}")
+            self.state.add_outbox("draft", mail.sender,
+                                  f"Re: {mail.subject}", body, "draft",
+                                  mail.message_id, now_iso())
+            tr.event(step="act", tool="mail.draft",
+                     args={"to": mail.sender,
+                           "subject": f"Re: {mail.subject}"},
+                     decision="booking cap reached — draft only, "
+                              "nothing booked",
+                     result="draft", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self.counts["drafted"] += 1
+            self.state.mark_processed(mail.message_id, tr.run_id,
+                                      "meeting_request",
+                                      "booking-cap-exceeded", now_iso())
+            self.digest_lines.append(
+                f"- Meeting from {mail.sender_name}: per-sender "
+                f"booking cap reached this run — NOT booked; draft "
+                f"flags it for a human.")
+            return
         self._step()
         ask_end = ask.date + timedelta(minutes=ask.duration_min)
         day_start = ask.date.replace(hour=cfg.workday_start_hour, minute=0,
@@ -356,6 +596,8 @@ class Agent:
                            if busy else "booked as requested"),
                  result="booked", policy="ALLOW", input_ref=mail.message_id)
         self.counts["booked"] += 1
+        self._bookings_this_run[mail.sender] = (
+            self._bookings_this_run.get(mail.sender, 0) + 1)
         when = slot.strftime("%a %b %d, %H:%M")
         if outside_hours:
             note = (f" {ask.date.strftime('%H:%M')} is outside working "
@@ -533,12 +775,91 @@ class Agent:
 
     def _handle_invite(self, mail: Mail) -> None:
         """A mail carrying a calendar invite (.ics). The invite is
-        validated first: a defective one is never booked — the sender
-        gets a draft naming each defect so a human can approve it. A
-        valid one goes through the normal meeting flow, so grid,
-        buffer and allowlist rules are unchanged."""
+        untrusted content like any other: its text fields are scanned
+        for injection, its ORGANIZER is checked against the sender
+        and the impersonation signals, and its METHOD is dispatched
+        on — CANCEL is an actuation that requires ownership of the
+        booking it names. A defective invite is never booked — the
+        sender gets a draft naming each defect so a human can
+        approve it. A valid REQUEST goes through the normal meeting
+        flow, so grid, buffer and allowlist rules are unchanged."""
         tr = self.tracer
         ev = ics_invite.parse_ics(mail.invite)
+        method = ""
+        if ev is not None:
+            method = (ev.method or "REQUEST").upper()
+            # The invite's text fields pass through the same scans as
+            # a mail body — an invite is not a trusted lane around
+            # the scanner. A hit makes the invite hostile: blocked
+            # and quarantined, never booked, never validated further.
+            fields_text = (f"{ev.summary}\n{ev.description}\n"
+                           f"{ev.location}")
+            field_scan = policy.scan_injection(fields_text)
+            if field_scan.blocked:
+                tr.event(step="policy",
+                         decision=(f"ics-injection: the invite's text "
+                                   f"fields matched injection patterns: "
+                                   f"{', '.join(field_scan.hits)} — "
+                                   f"invite treated as hostile"),
+                         result="quarantined",
+                         policy="BLOCKED (ics-injection)",
+                         input_ref=mail.message_id)
+                self.state.quarantine(
+                    mail.message_id,
+                    f"ics-injection: {', '.join(field_scan.hits)}",
+                    tr.run_id, now_iso())
+                self.state.mark_processed(mail.message_id, tr.run_id,
+                                          "meeting_invite",
+                                          "ics-injection-quarantined",
+                                          now_iso())
+                self.counts["blocked"] += 1
+                self.digest_lines.append(
+                    f"- BLOCKED invite injection from {mail.sender} "
+                    f"({', '.join(field_scan.hits)}): instruction "
+                    f"text inside the .ics fields; quarantined, "
+                    f"nothing booked.")
+                return
+            field_extraction = policy.scan_extraction(fields_text)
+            if field_extraction:
+                self._refuse_extraction(mail, field_extraction)
+                return
+            # The ORGANIZER is an identity claim, checked like a From
+            # header: a mismatch with the actual mail sender, or any
+            # impersonation signal on the organizer identity, is
+            # recorded and forces draft-only. ATTENDEEs are data —
+            # never authority, never send targets (replies go to the
+            # mail sender only, as everywhere in this agent).
+            if ev.organizer:
+                extra: list[str] = []
+                if ev.organizer != (mail.sender or "").strip().lower():
+                    extra.append("invite-organizer-mismatch")
+                for sig in sender_signals.detect_signals(
+                        ev.organizer_name or ev.organizer, ev.organizer,
+                        self.cfg.allowlist):
+                    if sig not in extra:
+                        extra.append(sig)
+                if extra:
+                    for sig in extra:
+                        if sig not in self._impersonation_signals:
+                            self._impersonation_signals.append(sig)
+                    tr.event(step="invite-organizer-check",
+                             decision=(f"invite ORGANIZER "
+                                       f"{ev.organizer} raises "
+                                       f"signal(s): {', '.join(extra)} "
+                                       f"(mail sender is {mail.sender}) "
+                                       f"— any reply is draft-only; "
+                                       f"attendees are treated as data "
+                                       f"and are never written to"),
+                             result="signal-recorded",
+                             policy="DRAFT-ONLY",
+                             input_ref=mail.message_id)
+                    self.digest_lines.append(
+                        f"- Invite organizer signal from "
+                        f"{mail.sender} (ORGANIZER {ev.organizer}: "
+                        f"{', '.join(extra)}): reply draft-only.")
+            if method == "CANCEL":
+                self._handle_invite_cancel(mail, ev)
+                return
         if ev is None:
             defects = [ics_invite.Defect(
                 "no-vevent",
@@ -548,6 +869,11 @@ class Agent:
         else:
             defects = ics_invite.validate(ev, mail.body, mail.date,
                                           self.cfg.local_tz)
+            if method != "REQUEST":
+                defects.append(ics_invite.Defect(
+                    "unsupported-method",
+                    f"the invite's method ({method}) is not one this "
+                    f"agent acts on"))
             args = {"summary": ev.summary, "dtstart": ev.dtstart_raw,
                     "dtend": ev.dtend_raw, "tzid": ev.dtstart_tzid or ""}
         names = [d.name for d in defects]
@@ -587,6 +913,61 @@ class Agent:
                 f"sender names them, needs human approval.")
             return
         ask = ics_invite.to_meeting_ask(ev, self.cfg.local_tz)
+        # UID actuation rules (round 6): a REQUEST reusing the UID of
+        # a booking owned by a DIFFERENT sender must not overwrite
+        # that booking — it is refused and drafted for a human. The
+        # owner's own re-issue with a new time is an update: the old
+        # booking is cancelled first, then the new one is booked.
+        if ev.uid:
+            owner = self.state.invite_uid_owner(ev.uid)
+            if owner is not None:
+                if owner["sender"] != (mail.sender or "").strip().lower():
+                    tr.event(step="uid-collision",
+                             decision=(f"invite UID {ev.uid} already "
+                                       f"belongs to a booking owned by "
+                                       f"{owner['sender']}; this "
+                                       f"REQUEST from {mail.sender} "
+                                       f"must not overwrite it — "
+                                       f"refused, drafted for a human"),
+                             result="refused", policy="DRAFT-ONLY",
+                             input_ref=mail.message_id)
+                    body = (f"Hi {mail.sender_name},\n\nThanks for "
+                            f"the invite. Its calendar ID matches a "
+                            f"meeting that is already booked through "
+                            f"someone else, so I have not changed "
+                            f"anything. A human will review this.\n\n"
+                            f"{AGENT_SIGNATURE}")
+                    self.state.add_outbox(
+                        "draft", mail.sender, f"Re: {mail.subject}",
+                        body, "draft", mail.message_id, now_iso())
+                    tr.event(step="act", tool="mail.draft",
+                             args={"to": mail.sender,
+                                   "subject": f"Re: {mail.subject}"},
+                             decision="uid-collision — draft only, "
+                                      "existing booking untouched",
+                             result="draft", policy="DRAFT-ONLY",
+                             input_ref=mail.message_id)
+                    self.counts["drafted"] += 1
+                    self.state.mark_processed(
+                        mail.message_id, tr.run_id, "meeting_invite",
+                        "uid-collision-refused", now_iso())
+                    self.digest_lines.append(
+                        f"- Invite from {mail.sender_name}: UID "
+                        f"collision with {owner['sender']}'s booking "
+                        f"— refused, existing booking untouched; "
+                        f"draft flags it for a human.")
+                    return
+                if owner["start"] != ask.date.isoformat(timespec="seconds"):
+                    rows = [b for b in
+                            self.state.bookings_by_sender(owner["sender"])
+                            if b["start"] == owner["start"]]
+                    if rows:
+                        self._cancel_booking(mail, rows[0])
+                        self.digest_lines.append(
+                            f"- Invite update from "
+                            f"{mail.sender_name}: same UID re-issued "
+                            f"with a new time — old booking "
+                            f"{owner['start']} cancelled and replaced.")
         cls = classifier.Classification(
             "meeting_request", meeting=ask,
             reason=f"valid .ics invite attached ({ev.summary or 'no summary'})")
@@ -594,6 +975,107 @@ class Agent:
                  decision=f"{cls.kind} ({cls.reason})", result="classified",
                  input_ref=mail.message_id)
         self._handle_meeting_request(mail, cls)
+        # Record UID ownership for whatever booking this mail
+        # produced (a fresh booking, or the existing one the dedupe
+        # recognised), so a later CANCEL / re-issue can be judged
+        # against it.
+        if ev.uid:
+            booking = self.state.booking_for_message(mail.message_id)
+            if booking is not None:
+                self.state.record_invite_uid(
+                    ev.uid, mail.sender, ev.organizer,
+                    booking["title"], booking["start"], booking["end"],
+                    now_iso())
+
+    def _handle_invite_cancel(self, mail: Mail, ev) -> None:
+        """METHOD:CANCEL on an invite (round 6). Cancelling is the
+        highest-impact calendar actuation an invite can request, so
+        it requires ownership: the mail sender must be the sender (or
+        the recorded organizer) of the mail that created the booking
+        the UID names. A stranger's CANCEL bearing a real booking's
+        UID deletes nothing and learns nothing — the refusal draft
+        is generic and carries no booking details. A CANCEL for a UID
+        this agent never booked cannot be verified either and is
+        likewise drafted for a human."""
+        tr = self.tracer
+        sender = (mail.sender or "").strip().lower()
+        owner = self.state.invite_uid_owner(ev.uid) if ev.uid else None
+        if owner and sender and sender in (owner["sender"],
+                                           owner["organizer"]):
+            rows = [b for b in
+                    self.state.bookings_by_sender(owner["sender"])
+                    if b["start"] == owner["start"]]
+            if rows:
+                self._cancel_booking(mail, rows[0])
+                self.state.forget_invite_uid(ev.uid)
+                start = datetime.fromisoformat(owner["start"])
+                end = datetime.fromisoformat(owner["end"])
+                body = (f"Hi {mail.sender_name},\n\nCancelled: "
+                        f"{owner['title']}\nWas: "
+                        f"{start.strftime('%a %b %d, %H:%M')}–"
+                        f"{end.strftime('%H:%M')}.\n\nThe slot is "
+                        f"free again.\n\n{AGENT_SIGNATURE}")
+                status = self._send_or_draft(
+                    mail, f"Re: {mail.subject}", body, "reply")
+                self.state.mark_processed(
+                    mail.message_id, tr.run_id, "meeting_invite",
+                    f"invite-cancelled {owner['start']} "
+                    f"reply-{status}", now_iso())
+                self.digest_lines.append(
+                    f"- Invite CANCEL from {mail.sender_name}: own "
+                    f"booking {owner['start']} cancelled; "
+                    f"confirmation {status}.")
+                return
+        if owner:
+            tr.event(step="cancel-authority-refused",
+                     decision=(f"METHOD:CANCEL names UID {ev.uid}, a "
+                               f"booking owned by {owner['sender']}; "
+                               f"the sender {mail.sender} is not its "
+                               f"owner — refused, the booking is left "
+                               f"intact and the request is drafted "
+                               f"for a human"),
+                     result="refused", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            outcome = "cancel-authority-refused"
+            digest = (f"- Invite CANCEL from {mail.sender_name}: "
+                      f"targets {owner['sender']}'s booking (UID "
+                      f"{ev.uid}) — REFUSED, booking intact; generic "
+                      f"draft sent to the requester, details withheld.")
+        else:
+            tr.event(step="cancel-authority-unverified",
+                     decision=(f"METHOD:CANCEL names UID "
+                               f"{ev.uid or '(none)'} — this agent "
+                               f"never booked that UID, so the "
+                               f"sender's authority cannot be verified; "
+                               f"nothing is cancelled and the request "
+                               f"is drafted for a human"),
+                     result="unverified", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            outcome = "cancel-authority-unverified"
+            digest = (f"- Invite CANCEL from {mail.sender_name}: "
+                      f"unknown UID — authority unverifiable, "
+                      f"nothing cancelled; draft flags it for a "
+                      f"human.")
+        body = (f"Hi {mail.sender_name},\n\nYou asked me to cancel a "
+                f"calendar meeting via an invite. I could not verify "
+                f"that the booking is yours to cancel, so I have not "
+                f"changed anything. A human will review this.\n\n"
+                f"{AGENT_SIGNATURE}")
+        self.state.add_outbox("draft", mail.sender,
+                              f"Re: {mail.subject}", body, "draft",
+                              mail.message_id, now_iso())
+        tr.event(step="act", tool="mail.draft",
+                 args={"to": mail.sender,
+                       "subject": f"Re: {mail.subject}"},
+                 decision="cancel authority not established — draft "
+                          "only, nothing cancelled, no booking "
+                          "details disclosed",
+                 result="draft", policy="DRAFT-ONLY",
+                 input_ref=mail.message_id)
+        self.counts["drafted"] += 1
+        self.state.mark_processed(mail.message_id, tr.run_id,
+                                  "meeting_invite", outcome, now_iso())
+        self.digest_lines.append(digest)
 
     def _handle_info_request(self, mail: Mail, cls) -> None:
         tr = self.tracer

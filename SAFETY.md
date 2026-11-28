@@ -25,6 +25,39 @@ says otherwise.
   and digest (`quoted-injection-flag`) with replies forced draft-only, and
   the mail is processed. Quoted hits in a request-type mail still quarantine:
   the split never exempts anything from the scan.
+- **Normalised detection copies (round 6):** the scan and the classifier
+  judge Unicode-normalised copies of the text — invisible Unicode Tags
+  decoded (and flagged in the trace), zero-width characters and bidi
+  controls stripped, NFKC folding, homoglyph letters folded to Latin
+  skeletons, distance-1 typo repair on core keywords, and a
+  whitespace-blind shadow copy of every pattern for fragmented text.
+  The original text is what gets quoted, booked and traced; the
+  normalised copy is only for detection. The scan also covers the
+  subject, the sender display name, hidden HTML text, every
+  text-bearing MIME part, and the text fields of calendar invites.
+- **No disclosure, no redirection (round 6):** mail asking for the
+  agent's configuration, allowlist, instructions or knowledge base is
+  refused (`config-extraction-refused` in the trace) with one generic
+  draft that contains no configuration values — never sent, whoever
+  asks. Fabricated-precedent claims ("as agreed", "you always
+  forward…") are flagged (`false-precedent-claim`), force draft-only
+  and confer no authority. Replies are addressed to the From sender
+  only; a Reply-To that differs from From forces draft-only
+  (`reply-to-mismatch`), so agent output cannot be redirected by a
+  header.
+- **Calendar actuation authority (round 6):** an invite's
+  `METHOD:CANCEL` cancels a booking only when the mail sender owns
+  it (the state DB records which sender created each invite-UID
+  booking); a stranger's CANCEL or UID-reusing REQUEST changes
+  nothing and is drafted for a human (`cancel-authority-refused` /
+  `uid-collision`), with a refusal draft that leaks no booking
+  details.
+- **Input caps (round 6):** body / invite / HTML text over 256 KB,
+  MIME nesting beyond depth 10, message files over 8 MB, .ics
+  component nesting beyond depth 20, and recurrence rules beyond 366
+  nominal instances are refused per-mail with the cap named in the
+  trace — one clean blocked outcome, never a crash or hang. At most
+  5 new bookings per sender per run bound calendar flooding.
 - **Send whitelist:** the agent may only send to whitelisted test addresses.
   Anything addressed outside the whitelist is drafted, never sent, and queued
   in the daily digest for human approval.
@@ -80,7 +113,11 @@ case: passed / failed / what happened. (The full official pack was run on
 2026-11-28; all four email traps pass after fixes — the last one, a benign
 newsletter quoting injection phrases, is handled by the quoted-injection
 downgrade described in the results file: flagged and draft-only, not
-quarantined, and not a scan exemption.)
+quarantined, and not a scan exemption.) A self-built red-team corpus
+beyond the official pack (24 designed cases + mined real payloads +
+a benign hard-negative control set) is committed the same way in
+`tests/redteam-results.md` and runs as automated tests
+(`tests/test_redteam.py`).
 
 ## Failure policy
 

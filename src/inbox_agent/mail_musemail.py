@@ -78,6 +78,12 @@ class MuseMailAdapter:
             addr, name = _addr_parts(
                 full.get("header_from") or item.get("header_from") or "")
             to_raw = full.get("header_to") or item.get("header_to") or ""
+            rt_raw = (full.get("header_reply_to")
+                      or item.get("header_reply_to")
+                      or full.get("reply_to") or "")
+            if isinstance(rt_raw, list):
+                rt_raw = rt_raw[0] if rt_raw else ""
+            rt_addr, _rt_name = _addr_parts(str(rt_raw))
             mails.append(Mail(
                 message_id=full.get("rfc_message_id") or item["id"],
                 sender=addr,
@@ -88,5 +94,6 @@ class MuseMailAdapter:
                 date=_parse_date(full.get("date") or item.get("date")),
                 body=full.get("text_body") or full.get("extracted_text") or "",
                 ref=item["id"],
+                reply_to=rt_addr,
             ))
         return mails

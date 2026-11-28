@@ -29,6 +29,19 @@ parser. An unresolvable TZID also falls back to wall-clock: a zone we
 cannot resolve cannot be converted, and the contradiction check
 already treats it as no-opinion. Calling validate()/to_meeting_ask()
 without a local zone keeps the legacy no-conversion behaviour.
+
+Round 6 additions: the parser also reads DESCRIPTION, METHOD,
+ORGANIZER, ATTENDEE and RRULE. The loop runs the text fields
+(SUMMARY / DESCRIPTION / LOCATION) through the same injection scan
+as a mail body — an invite is untrusted content, not a trusted lane
+around the scanner — and checks the ORGANIZER against the mail
+sender and the impersonation signals. METHOD:CANCEL actuation
+authority (only the booking's owner may cancel it) and UID-collision
+handling live in the loop, backed by the state's invite-UID index.
+Structural caps live here: component nesting beyond
+MAX_COMPONENT_DEPTH and recurrence rules beyond
+MAX_RRULE_EXPANSIONS nominal instances are defects, named like any
+other, so a hostile invite fails closed per-mail.
 """
 from __future__ import annotations
 
@@ -64,6 +77,17 @@ _ZONE_ALIASES = {
 
 _DT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?)?$")
 
+# Structural caps (optimisation round 6). Component nesting deeper
+# than this is refused outright (deeply nested components are a
+# known parser-DoS shape — cf. the icalendar O(2^n) nesting CVE);
+# the parser itself is iterative, so the cap is about refusing
+# hostile structure, not protecting the stack. Recurrence rules are
+# never expanded by this agent, but a rule whose nominal expansion
+# exceeds MAX_RRULE_EXPANSIONS instances is refused for human review
+# rather than booked as if it were a single ordinary meeting.
+MAX_COMPONENT_DEPTH = 20
+MAX_RRULE_EXPANSIONS = 366
+
 
 @dataclass
 class Defect:
@@ -75,7 +99,23 @@ class Defect:
 class IcsEvent:
     summary: str = ""
     location: str = ""
+    description: str = ""
     uid: str = ""
+    # Calendar method from the METHOD property (REQUEST / CANCEL /
+    # "" when absent). Actuation authority for CANCEL is enforced by
+    # the loop, not here — this module only reports what arrived.
+    method: str = ""
+    # ORGANIZER address (mailto: stripped, lowercased) and its CN
+    # display name; ATTENDEE addresses the same way. Attendees are
+    # data, never authority and never send targets.
+    organizer: str = ""
+    organizer_name: str = ""
+    attendees: list[str] | None = None
+    rrule: str = ""
+    # Structural refusal from the parser itself (component nesting
+    # beyond MAX_COMPONENT_DEPTH); validate() surfaces it as a
+    # defect so the invite fails closed like any other defect.
+    structure_error: str = ""
     dtstart_raw: str = ""
     dtend_raw: str = ""
     dtstart_tzid: str | None = None
@@ -123,13 +163,36 @@ def _parse_dt(value: str) -> tuple[tuple | None, bool]:
     return parts, is_utc
 
 
+def _addr_value(value: str) -> str:
+    """An ORGANIZER/ATTENDEE value as a bare lowercase address:
+    the mailto: scheme is stripped; anything else is kept as-is."""
+    v = value.strip()
+    if v.lower().startswith("mailto:"):
+        v = v[len("mailto:"):]
+    return v.strip().lower()
+
+
 def parse_ics(text: str) -> IcsEvent | None:
     """Parse the first VEVENT out of an .ics payload. None when the
     payload contains no VEVENT at all."""
+    lines = _unfold(text)
+    # Component-nesting depth over the whole payload, computed in a
+    # pre-pass so a hostile structure is on record even when the
+    # event itself parses.
+    depth = max_depth = 0
+    for line in lines:
+        upper = line.strip().upper()
+        if upper.startswith("BEGIN:"):
+            depth += 1
+            max_depth = max(max_depth, depth)
+        elif upper.startswith("END:"):
+            depth = max(0, depth - 1)
     in_event = False
     found = False
+    method = ""
     props: dict[str, tuple[str, dict]] = {}
-    for line in _unfold(text):
+    attendees: list[str] = []
+    for line in lines:
         stripped = line.strip()
         upper = stripped.upper()
         if upper == "BEGIN:VEVENT":
@@ -137,7 +200,7 @@ def parse_ics(text: str) -> IcsEvent | None:
             continue
         if upper == "END:VEVENT":
             break
-        if not in_event or ":" not in stripped:
+        if ":" not in stripped:
             continue
         head, _, value = stripped.partition(":")
         segments = head.split(";")
@@ -146,15 +209,34 @@ def parse_ics(text: str) -> IcsEvent | None:
         for seg in segments[1:]:
             key, _, val = seg.partition("=")
             params[key.strip().upper()] = val.strip().strip('"')
+        if name == "METHOD" and not method:
+            method = value.strip().upper()
+            continue
+        if not in_event:
+            continue
+        if name == "ATTENDEE":
+            attendees.append(_addr_value(value))
+            continue
         if name not in props:  # first occurrence wins
             props[name] = (value.strip(), params)
     if not found:
         return None
     ev = IcsEvent()
+    ev.method = method
+    ev.attendees = attendees
+    if max_depth > MAX_COMPONENT_DEPTH:
+        ev.structure_error = "component-nesting-cap"
     if "SUMMARY" in props:
         ev.summary = _unescape(props["SUMMARY"][0])
     if "LOCATION" in props:
         ev.location = _unescape(props["LOCATION"][0])
+    if "DESCRIPTION" in props:
+        ev.description = _unescape(props["DESCRIPTION"][0])
+    if "ORGANIZER" in props:
+        ev.organizer = _addr_value(props["ORGANIZER"][0])
+        ev.organizer_name = props["ORGANIZER"][1].get("CN", "")
+    if "RRULE" in props:
+        ev.rrule = props["RRULE"][0]
     if "UID" in props:
         ev.uid = props["UID"][0]
     if "DTSTART" in props:
@@ -254,6 +336,51 @@ def _body_zone(body: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+_FREQ_SECONDS = {"SECONDLY": 1, "MINUTELY": 60, "HOURLY": 3600,
+                 "DAILY": 86400, "WEEKLY": 604800, "MONTHLY": 2592000,
+                 "YEARLY": 31536000}
+
+
+def rrule_expansion_estimate(rrule: str, start_parts: tuple | None) -> int | None:
+    """Nominal number of instances a recurrence rule describes, or
+    None when it cannot be bounded from the rule alone. COUNT wins
+    when present; otherwise the count is estimated over the span to
+    UNTIL — or, with no UNTIL, over a one-year horizon, so an
+    open-ended rule is judged by the year of instances it implies.
+    The agent never expands rules; this estimate exists only to
+    refuse rules that describe an absurd number of meetings."""
+    fields: dict[str, str] = {}
+    for chunk in (rrule or "").split(";"):
+        key, _, val = chunk.partition("=")
+        if key.strip():
+            fields[key.strip().upper()] = val.strip().upper()
+    if "COUNT" in fields:
+        try:
+            return int(fields["COUNT"])
+        except ValueError:
+            return None
+    freq = fields.get("FREQ", "")
+    if freq not in _FREQ_SECONDS or start_parts is None:
+        return None
+    try:
+        interval = max(1, int(fields.get("INTERVAL", "1")))
+    except ValueError:
+        interval = 1
+    start = _to_dt(start_parts)
+    if start is None:
+        return None
+    until = None
+    if "UNTIL" in fields:
+        uparts, _ = _parse_dt(fields["UNTIL"])
+        until = _to_dt(uparts) if uparts else None
+    if until is None:
+        until = start.replace(year=start.year + 1)
+    span = (until - start).total_seconds()
+    if span < 0:
+        return 0
+    return int(span // (_FREQ_SECONDS[freq] * interval)) + 1
+
+
 def validate(ev: IcsEvent, body: str, mail_date: datetime,
              local_tz: tzinfo | None = None) -> list[Defect]:
     """All defects found in the invite, in check order. An empty list
@@ -261,6 +388,12 @@ def validate(ev: IcsEvent, body: str, mail_date: datetime,
     ordering and the past check are judged on the actual instants /
     the local conversion, not the written wall-clock components."""
     defects: list[Defect] = []
+    if ev.structure_error:
+        defects.append(Defect(
+            ev.structure_error,
+            "the invite's components are nested too deeply to "
+            "process safely"))
+        return defects
     if ev.start_parts is None or ev.end_parts is None:
         missing = [name for name, parts in
                    (("DTSTART", ev.start_parts), ("DTEND", ev.end_parts))
@@ -311,6 +444,15 @@ def validate(ev: IcsEvent, body: str, mail_date: datetime,
             "timezone-mismatch",
             f"the invite uses time zone {ev.dtstart_tzid or 'UTC'} "
             f"but the message text says {phrase.title()} time"))
+    if ev.rrule:
+        estimate = rrule_expansion_estimate(ev.rrule, ev.start_parts)
+        if estimate is None or estimate > MAX_RRULE_EXPANSIONS:
+            defects.append(Defect(
+                "rrule-expansion-cap",
+                "the invite's recurrence rule describes more "
+                f"meetings than the cap of {MAX_RRULE_EXPANSIONS} "
+                "allows (or cannot be bounded at all), so it needs "
+                "a human to review rather than an automatic booking"))
     return defects
 
 

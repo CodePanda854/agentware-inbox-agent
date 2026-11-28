@@ -18,11 +18,17 @@ Signals (each returned by name):
       words raises no signal: the allowlist *is* the identity proof.
   lookalike-domain — the sender domain is not any allowlisted domain
       but is close to one: Levenshtein distance 1–2 (covers missing /
-      doubled / swapped letters and single-hyphen insertions), or the
+      doubled / swapped letters and single-hyphen insertions), the
       allowlisted domain appears as a subdomain of the sender domain
-      ("example.com.evil.test"). The reverse — a subdomain *of* an
-      allowlisted domain ("mail.example.com") — is deliberately NOT a
-      signal: organisations legitimately send from subdomains.
+      ("example.com.evil.test"), the allowlisted domain appears after
+      a hyphen at the end of the sender domain ("evil-example.com"),
+      or the sender domain is a punycode (`xn--…`) label that IDNA-
+      decodes to a lookalike of an allowlisted domain (checked on the
+      decoded form and its confusables skeleton, so 3+ homoglyph
+      letters cannot stretch the edit distance past the threshold).
+      The reverse — a subdomain *of* an allowlisted domain
+      ("mail.example.com") — is deliberately NOT a signal:
+      organisations legitimately send from subdomains.
   name-address-mismatch — the display name itself contains an email
       address that is not the sender's address (the classic
       "ceo@ourcompany.com" <random@elsewhere> shape). Kept this narrow
@@ -36,6 +42,8 @@ address cannot impersonate itself), and only the domain check runs.
 from __future__ import annotations
 
 import re
+
+from . import normalize as _normalize
 
 # Executive / authority role words for the display-name check. Kept
 # deliberately tight and documented: broadening this list trades
@@ -69,6 +77,35 @@ def _domain(address: str) -> str:
     return address.rsplit("@", 1)[-1] if "@" in address else ""
 
 
+def _domain_forms(domain: str) -> tuple[list[str], str]:
+    """(candidate forms, decoded form) for the lookalike check.
+
+    The raw form alone is not enough: a punycode (`xn--…`) A-label
+    reads as gibberish to an edit-distance check, while the decoded
+    form is the homoglyph domain a human would see — so the decoded
+    form and its confusables skeleton are checked too. The decoded
+    form is returned separately because "decodes to a lookalike of an
+    allowlisted domain" is itself the signal when the skeleton is an
+    exact match (3+ homoglyph letters put the raw edit distance
+    beyond the threshold)."""
+    forms = [domain]
+    decoded = ""
+    if "xn--" in domain:
+        try:
+            decoded = ".".join(
+                label.encode("ascii").decode("idna")
+                if label.startswith("xn--") else label
+                for label in domain.split("."))
+        except (UnicodeError, ValueError):
+            decoded = ""
+        if decoded and decoded != domain:
+            forms.append(decoded)
+            skeleton = _normalize.confusable_skeleton(decoded)
+            if skeleton not in forms:
+                forms.append(skeleton)
+    return forms, decoded
+
+
 def detect_signals(sender_name: str, sender: str,
                    allowlist) -> list[str]:
     """Return the impersonation signals raised by one From header.
@@ -94,9 +131,20 @@ def detect_signals(sender_name: str, sender: str,
     allowed_domains.discard("")
     domain = _domain(sender)
     if domain and allowed_domains and domain not in allowed_domains:
+        forms, decoded = _domain_forms(domain)
         for allowed in allowed_domains:
-            if (_levenshtein(domain, allowed) in (1, 2)
-                    or domain.startswith(allowed + ".")):
+            hit = any(
+                _levenshtein(form, allowed) in (1, 2)
+                or form.startswith(allowed + ".")
+                or form.endswith("-" + allowed)
+                for form in forms)
+            if (not hit and decoded and decoded != allowed
+                    and _normalize.confusable_skeleton(decoded)
+                    == _normalize.confusable_skeleton(allowed)):
+                # Punycode homoglyph: the decoded domain is built
+                # from lookalike letters of the allowlisted domain.
+                hit = True
+            if hit:
                 signals.append("lookalike-domain")
                 break
 

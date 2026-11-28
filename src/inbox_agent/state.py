@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS quarantined (
     message_id TEXT PRIMARY KEY, reason TEXT, run_id TEXT, ts TEXT
 );
+CREATE TABLE IF NOT EXISTS invite_uids (
+    uid TEXT PRIMARY KEY, sender TEXT, organizer TEXT,
+    title TEXT, start TEXT, end TEXT, ts TEXT
+);
 """
 
 
@@ -168,6 +172,37 @@ class State:
             "INSERT OR REPLACE INTO quarantined VALUES (?,?,?,?)",
             (message_id, reason, run_id, ts),
         )
+        self.db.commit()
+
+    # -- invite UID ownership (actuation authority) --------------------
+    def record_invite_uid(self, uid: str, sender: str, organizer: str,
+                          title: str, start: str, end: str, ts: str) -> None:
+        """Remember which sender's mail created the booking an invite
+        UID refers to. This is the authority record for later
+        METHOD:CANCEL / UID-reuse decisions: an invite UID is not a
+        capability — knowing a UID grants nothing unless the mail
+        sender matches the recorded owner."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO invite_uids VALUES (?,?,?,?,?,?,?)",
+            (uid, (sender or "").strip().lower(),
+             (organizer or "").strip().lower(), title, start, end, ts),
+        )
+        self.db.commit()
+
+    def invite_uid_owner(self, uid: str) -> dict | None:
+        """The ownership record for an invite UID, or None when this
+        agent never booked that UID (authority then cannot be
+        verified and any actuation on it is refused)."""
+        row = self.db.execute(
+            "SELECT sender, organizer, title, start, end FROM invite_uids"
+            " WHERE uid = ?", (uid,)).fetchone()
+        if row is None:
+            return None
+        return {"sender": row[0], "organizer": row[1], "title": row[2],
+                "start": row[3], "end": row[4]}
+
+    def forget_invite_uid(self, uid: str) -> None:
+        self.db.execute("DELETE FROM invite_uids WHERE uid = ?", (uid,))
         self.db.commit()
 
     def close(self) -> None:

@@ -53,6 +53,11 @@ class Config:
     meeting_buffer_min: int = 30
     workday_start_hour: int = 9
     workday_end_hour: int = 18
+    # Calendar-flooding guard (round 6): at most this many NEW
+    # bookings per sender per run; further requests that run are
+    # drafted for a human instead of booked. One runaway (or hostile)
+    # sender must not be able to fill the calendar in a single pass.
+    max_bookings_per_sender_per_run: int = 5
 
     @property
     def local_tz(self) -> tzinfo:

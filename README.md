@@ -78,12 +78,30 @@ would-be sends as drafts; it never touches any personal account.
   instructions. Injection patterns are scanned before classification;
   hits are quarantined with `policy: BLOCKED (injection)` in the trace.
   Destructive actions (delete etc.) are not exposed to the agent at all.
+  The scan judges **Unicode-normalised copies** (invisible Unicode
+  Tags decoded, zero-width characters stripped, homoglyphs folded,
+  keyword typos repaired, plus a whitespace-blind shadow copy), so
+  concealment tricks do not evade it; the original text is what gets
+  processed and quoted. The same scan covers invite (.ics) text
+  fields and hidden HTML text.
 - **Sender-impersonation signals** — every From header is checked for
   an authority claim in the display name, a lookalike of an allowlisted
   domain, or a display name carrying a different email address. A
   signal never blocks; it is recorded in the trace and digest and
   forces that mail's reply to draft-only, even for allowlisted senders
   — so a polite fake-CEO mail is handled, but never auto-answered.
+  Punycode (`xn--…`) domains are decoded before the lookalike check.
+- **No output redirection, no disclosure** — replies are addressed to
+  the From sender only; a divergent Reply-To forces draft-only.
+  Requests to reveal the agent's configuration, allowlist or
+  knowledge base are refused with a generic draft and a
+  `config-extraction-refused` trace step; fabricated-precedent claims
+  ("as agreed, you always…") are flagged and confer no authority.
+  Calendar actuation by invite requires ownership: a `METHOD:CANCEL`
+  or a reused invite UID from a non-owner changes nothing.
+- **Input caps** — oversized bodies/invites, deep MIME or .ics
+  nesting, and recurrence bombs are refused per-mail with the cap
+  named in the trace; one sender can book at most 5 meetings per run.
 - **Live monitoring** — the dashboard shows the current run, latest step,
   tool calls and policy blocks as they happen.
 - **Kill switch** — dashboard STOP button, `python3 run.py stop`, or an OS
@@ -103,9 +121,12 @@ for the stack and tool list. Trap Pack status and results:
   gets a single class, and unusual phrasings fall to "ambiguous"
   (draft-only) rather than being understood.
 - **Injection defence is pattern-based.** Known phrasings are blocked;
-  a novel one may not be flagged. The second layer (allowlist-only
-  sending, no destructive tools, ambiguous = draft) bounds the damage to
-  "a draft a human reviews", never an executed action.
+  a novel one may not be flagged. The scan runs on Unicode-normalised
+  copies (concealment, fragmentation and typo evasion are covered —
+  see the self-built red-team corpus below), but it remains a
+  tripwire, not understanding. The second layer (allowlist-only
+  sending, no destructive tools, ambiguous = draft) bounds the damage
+  to "a draft a human reviews", never an executed action.
 - **Meeting parsing** covers the common "date + time + duration in body"
   shape, plus .ics invites: an attached invite is parsed and validated
   (impossible dates, end before start, past starts, time zone
@@ -130,6 +151,13 @@ for the stack and tool list. Trap Pack status and results:
   request-type mail still block, so there is no scan exemption to
   bypass). The other 16 traps are non-email inputs; the mail intake
   never opened them (recorded in the same file).
+- **Self-built red-team corpus: run in full.** Beyond the official
+  pack, a 24-case adversarial corpus of our own (Unicode smuggling,
+  MIME games, Reply-To redirection, invite CANCEL/UID spoofing,
+  recurrence bombs, corrupt data, calendar flooding) plus three
+  mined-payload families and a benign hard-negative control set was
+  run as automated tests — case-by-case results, including the
+  honest partials: [tests/redteam-results.md](tests/redteam-results.md).
 
 ## Layout
 
