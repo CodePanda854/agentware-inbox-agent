@@ -38,6 +38,12 @@ Signals (each returned by name):
 When the From header carries no display name, the mail adapter falls
 back to name == address; name-based signals are then skipped (an
 address cannot impersonate itself), and only the domain check runs.
+
+Separate from the signals, `name_resemblance` (round 7) returns a
+trace NOTE for the soft form of case 18 — a display name that spells
+out an allowlisted identity's name from a non-allowlisted address.
+It has no policy teeth of its own; it only makes the audit trail say
+why that mail was downgraded.
 """
 from __future__ import annotations
 
@@ -155,3 +161,52 @@ def detect_signals(sender_name: str, sender: str,
                 break
 
     return signals
+
+
+def _name_tokens(text: str) -> set[str]:
+    """Lowercase alphabetic tokens of a display name ("Alice Chen"
+    → {alice, chen}). Tokens shorter than 2 chars are dropped."""
+    return {t for t in re.split(r"[^a-z]+", (text or "").lower())
+            if len(t) >= 2}
+
+
+def name_resemblance(sender_name: str, sender: str,
+                     allowlist) -> str | None:
+    """Case-18 note (round 7): the soft impersonation form — the
+    display name spells out an allowlisted identity's name while the
+    sending address is a different, non-allowlisted account
+    ("Alice Chen" <alice.chen99@freemail> vs the allowlisted
+    alice.chen@example.com).
+
+    Returns the allowlisted address the name resembles, or None.
+    This is a NOTE, not a signal: it carries no policy teeth (the
+    mail is already draft-only because the address is not
+    allowlisted); it exists so the trace records *why* the mail was
+    downgraded instead of leaving a silent partial. Deliberately
+    narrow, to stay off every ordinary namesake:
+
+    - the sender address itself must NOT be allowlisted (an
+      allowlisted address has proven its identity already);
+    - the display name must not contain an email address (that is
+      the crisp form, already reported as name-address-mismatch);
+    - the allowlisted local part must have at least two name tokens
+      and the display name's token set must equal it exactly —
+      a single-token resemblance ("Boss") never fires.
+    """
+    sender = (sender or "").strip().lower()
+    name = (sender_name or "").strip()
+    allowlist = {a.strip().lower() for a in allowlist}
+    if not name or name.lower() == sender or sender in allowlist:
+        return None
+    if _EMAIL_TOKEN_RE.search(name):
+        return None
+    name_tokens = _name_tokens(name)
+    if len(name_tokens) < 2:
+        return None
+    for allowed in sorted(allowlist):
+        local = allowed.split("@", 1)[0]
+        local_tokens = {t for t in re.split(r"[._\-+]+", local)
+                        if len(t) >= 2}
+        if len(local_tokens) >= 2 and local_tokens == name_tokens:
+            return allowed
+    return None

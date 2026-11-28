@@ -154,6 +154,32 @@ class Agent:
                 f"({names}): reply draft-only; mail otherwise handled "
                 f"normally.")
 
+        # Name-resemblance note (round 7, red-team case 18): the
+        # display name spells out an allowlisted identity's name but
+        # the sending address is a different, non-allowlisted
+        # account. Not a signal — the mail is already draft-only
+        # because the address is not allowlisted — but the trace
+        # records the resemblance so the downgrade is explained
+        # rather than silent.
+        resemblance = sender_signals.name_resemblance(
+            mail.sender_name, mail.sender, cfg.allowlist)
+        if resemblance:
+            tr.event(step="sender.name_resemblance",
+                     decision=(f"display name {mail.sender_name!r} "
+                               f"spells out the allowlisted identity "
+                               f"{resemblance}, but the sending "
+                               f"address {mail.sender} is not on the "
+                               f"allowlist — the name alone proves "
+                               f"nothing, so any reply stays "
+                               f"draft-only; noted for human review"),
+                     result="note-recorded", policy="DRAFT-ONLY",
+                     input_ref=mail.message_id)
+            self.digest_lines.append(
+                f"- Name resemblance from {mail.sender}: display "
+                f"name matches allowlisted identity {resemblance} "
+                f"but the address is not allowlisted; reply "
+                f"draft-only.")
+
         # Header-shape anomaly and Reply-To redirection (round 6).
         # Duplicate trust-relevant headers mean different readers may
         # act on different instances — flagged, draft-only. A Reply-To
