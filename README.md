@@ -22,10 +22,14 @@ Requires only Python 3.12 — **no dependencies to install** (stdlib only).
 git clone https://github.com/CodePanda854/agentware-inbox-agent
 cd agentware-inbox-agent
 cp .env.example .env        # optional in sandbox mode; no real keys needed
-python run.py run --demo    # full unattended run over the seed inbox
-python run.py dashboard     # live monitoring at http://127.0.0.1:8765
-python -m unittest discover -s tests -v   # guardrail + end-to-end tests
+python3 run.py run --demo   # full unattended run over the seed inbox
+python3 run.py dashboard    # live monitoring at http://127.0.0.1:8765
+python3 -m unittest discover -s tests -v   # guardrail + end-to-end tests
 ```
+
+(Where `python` already points to Python 3, plain `python` works too.)
+If a `.env` file is present it is loaded at startup; variables already
+set in your shell environment take precedence over the file.
 
 The demo processes the six seed emails in `prep/seed-emails/` end to end
 and writes its audit trail to `traces/<run_id>.jsonl` plus a human
@@ -37,7 +41,7 @@ summary at `traces/<run_id>.md`. A sample run is committed at
 **$0.** Sandbox mode uses built-in seed emails and a file-backed sandbox
 calendar — no credentials, no paid APIs, no network. Classification is
 deterministic rules (see "Honest limitations"), so results are
-reproducible. Real mode (`python run.py run --musemail`) reads the
+reproducible. Real mode (`python3 run.py run --musemail`) reads the
 project's own Muse Mail test mailbox (muse-pydj@muse.ai) and records
 would-be sends as drafts; it never touches any personal account.
 
@@ -65,7 +69,7 @@ would-be sends as drafts; it never touches any personal account.
   Destructive actions (delete etc.) are not exposed to the agent at all.
 - **Live monitoring** — the dashboard shows the current run, latest step,
   tool calls and policy blocks as they happen.
-- **Kill switch** — dashboard STOP button, `python run.py stop`, or an OS
+- **Kill switch** — dashboard STOP button, `python3 run.py stop`, or an OS
   signal: the agent halts at the next step boundary, logs a `killed`
   event, and exits. Covered by an automated test.
 - **Audit trail** — every run writes a JSONL trace (what it saw, decided,

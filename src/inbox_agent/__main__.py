@@ -1,9 +1,9 @@
 """CLI: run the agent, trigger the kill switch, serve the dashboard.
 
-  python run.py run --demo        sandbox run over the seed inbox
-  python run.py run --musemail    real-mode run over the Muse Mail mailbox
-  python run.py stop              trigger the kill switch
-  python run.py dashboard         live monitoring on :8765
+  python3 run.py run --demo        sandbox run over the seed inbox
+  python3 run.py run --musemail    real-mode run over the Muse Mail mailbox
+  python3 run.py stop              trigger the kill switch
+  python3 run.py dashboard         live monitoring on :8765
 """
 from __future__ import annotations
 

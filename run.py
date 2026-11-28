@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Entry point shim: puts src/ on the path and runs the agent CLI.
 
-Usage: python run.py run --demo | stop | dashboard
+Usage: python3 run.py run --demo | stop | dashboard
 """
 import sys
 from pathlib import Path

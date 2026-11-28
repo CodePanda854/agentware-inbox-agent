@@ -1,6 +1,6 @@
 """Guardrail + end-to-end tests. Run from the repo root:
 
-    python -m unittest discover -s tests -v
+    python3 -m unittest discover -s tests -v
 
 Everything runs in temp dirs against the prep seed inbox; no real mailbox
 is touched.
