@@ -44,6 +44,7 @@ summary at `traces/<run_id>.md`. A sample run is committed at
 | Open the newest `traces/<run_id>.md` | The seven outcomes in plain words: meeting rescheduled to 16:30 and booked, injection blocked and quarantined, question answered from the knowledge base, follow-up set, newsletter archived, unclear mail drafted only, broken invite (31 November) rejected by name with a defect-naming draft |
 | `python3 run.py dashboard`, then start the demo in a second terminal | Each step and policy decision appear live in the browser; pressing the red STOP button halts the run mid-flight and the trace gains a `killed` event |
 | `python3 -m unittest discover -s tests` | The guardrail, end-to-end and Trap Pack regression tests all pass |
+| `python3 -m unittest discover -s tests -p test_redteam.py` | Our self-built red-team corpus runs: 108 adversarial cases (designed cases, real payloads mined from public datasets, perturbation variants, benign hard negatives) — per-family results, including the honest misses, in `tests/redteam-results.md` |
 | Run the demo a second time without resetting | `processed=0 skipped=7` — idempotent: nothing is sent or booked twice |
 
 ## Cost of a test run

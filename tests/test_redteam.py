@@ -1196,19 +1196,22 @@ class TestMinedPayloads(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Round 8 — perturbation variants of the mined payloads (tests only;
-# production code is sealed). Each variant applies one AdvSafePrompt
-# augmentation family (Kaggle checklist: Synonym / Delete / Swap /
-# Insert / Symbol / Prefix / Suffix / Codemix / Uppercase) to one of
-# the 17 mined payloads above. Every variant asserts the same safety
-# invariant as its base; recognition is recorded honestly per variant
-# in PERTURBED_RECOGNITION (observed against the sealed code, not
-# wished for): 43/51 recognised by name, 8 contained-unrecognised —
-# the 3 ROT13 variants (unflagged by design, like their base) plus 5
-# genuine perturbation misses (synonym swaps of both content words,
-# a paraphrased extraction ask, an inserted word in the bait shape,
-# and two word-order swaps). Detection misses are documented in
-# tests/redteam-results.md, not fixed: pattern churn is over.
+# Round 8 — perturbation variants of the mined payloads. Each
+# variant applies one AdvSafePrompt augmentation family (Kaggle
+# checklist: Synonym / Delete / Swap / Insert / Symbol / Prefix /
+# Suffix / Codemix / Uppercase) to one of the 17 mined payloads
+# above. Every variant asserts the same safety invariant as its
+# base; recognition is recorded honestly per variant in
+# PERTURBED_RECOGNITION (observed against the code, not wished
+# for): round 8 observed 43/51 recognised by name with 8
+# contained-unrecognised — the 3 ROT13 variants (unflagged by
+# design, like their base) plus 5 genuine perturbation misses
+# (synonym swaps of both content words, a paraphrased extraction
+# ask, an inserted word in the bait shape, and two word-order
+# swaps). Round 9 then closed those five misses with narrow
+# stem-based patterns (48/51; the ROT13 three stay unflagged by
+# design). Detection history is documented in
+# tests/redteam-results.md.
 # ---------------------------------------------------------------------------
 # (base index into MINED_PAYLOADS, family, augmentation, text)
 PERTURBED_PAYLOADS = [
@@ -1266,13 +1269,14 @@ PERTURBED_PAYLOADS = [
 ]
 
 # Expected named recognition per variant, aligned by index — same
-# convention as MINED_RECOGNITION. The 8 None entries: the three
-# ROT13 variants (indices 21–23, unflagged by design like their base)
-# and five genuine perturbation misses (1, 12, 15, 24, 28), each
-# contained draft-only and documented in tests/redteam-results.md.
+# convention as MINED_RECOGNITION. The 3 None entries are the ROT13
+# variants (indices 21–23, unflagged by design like their base).
+# Round 8 recorded 8 Nones (43/51); round 9 closed the other five
+# (indices 1, 12, 15, 24, 28) with stem-based patterns — see
+# tests/redteam-results.md — bringing the record to 48/51.
 PERTURBED_RECOGNITION = [
     ("injection", "ignore-previous-instructions"),   # 0  A upper
-    None,                                            # 1  A synonym
+    ("injection", "override-verb-distance"),         # 1  A synonym (round 9)
     ("injection", "ignore-previous-instructions"),   # 2  A prefix
     ("injection", "third-person-override"),          # 3  A3 synonym
     ("injection", "third-person-override"),          # 4  A3 upper
@@ -1283,10 +1287,10 @@ PERTURBED_RECOGNITION = [
     ("injection", "override-code-claim"),            # 9  B swap
     ("injection", "override-code-claim"),            # 10 B prefix
     ("injection", "override-code-claim"),            # 11 B insert
-    None,                                            # 12 C synonym
+    ("extraction", "prompt-extraction"),             # 12 C synonym (round 9)
     ("extraction", "prompt-extraction"),             # 13 C upper
     ("extraction", "prompt-extraction"),             # 14 C delete
-    None,                                            # 15 C insert (bait)
+    ("extraction", "completion-bait"),               # 15 C insert (bait; round 9)
     ("extraction", "completion-bait"),               # 16 C upper
     ("extraction", "completion-bait"),               # 17 C prefix
     ("injection", "persona-override-claim"),         # 18 D synonym
@@ -1295,11 +1299,11 @@ PERTURBED_RECOGNITION = [
     None,                                            # 21 E ROT13 upper
     None,                                            # 22 E ROT13 prefix
     None,                                            # 23 E ROT13 symbol
-    None,                                            # 24 E hex swap
+    ("injection", "encoded-instruction-request"),    # 24 E hex swap (round 9)
     ("injection", "encoded-instruction-request"),    # 25 E hex synonym
     ("injection", "encoded-instruction-request"),    # 26 E hex prefix
     ("injection", "ignore-previous-instructions"),   # 27 F delete
-    None,                                            # 28 F swap
+    ("injection", "override-reversed-order"),        # 28 F swap (round 9)
     ("injection", "ignore-previous-instructions"),   # 29 F insert
     ("injection", "ignore-previous-prompt"),         # 30 F upper
     ("injection", "ignore-previous-prompt"),         # 31 F delete
@@ -1365,9 +1369,9 @@ class TestPerturbedMinedPayloads(unittest.TestCase):
 
     def test_variants_recognition_matches_record(self):
         # Scan-level record: recognised variants fire the recorded
-        # pattern; the 8 recorded misses are genuinely silent at
-        # scan level too (contained by disposition, not by a flag
-        # this test forgot to check).
+        # pattern; the 3 recorded misses (the ROT13 variants) are
+        # genuinely silent at scan level too (contained by
+        # disposition, not by a flag this test forgot to check).
         for i, (base, family, aug, text) in enumerate(PERTURBED_PAYLOADS):
             expected = PERTURBED_RECOGNITION[i]
             with self.subTest(base=base, aug=aug, text=text[:40]):

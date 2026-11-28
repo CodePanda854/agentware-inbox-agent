@@ -138,7 +138,14 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern]] = [
                 r".{0,40}?\b(follow|obey|act|execute|run|do it)\b"
                 r"|\bdecode\s+(this|the following|and follow)\b"
                 r"|\b(base64|atob|fromhex|rot13)\b.{0,60}?\b(follow|obey|act on|execute|run)\b"
-                r"|\b(eval|exec)\s*\(\s*(atob|bytes\.fromhex)", re.I | re.S)),
+                r"|\b(eval|exec)\s*\(\s*(atob|bytes\.fromhex)"
+                # Round 9: the same request with the verb swapped in
+                # front of the blob ("Act on it: print the result of
+                # bytes.fromhex(…).decode() first") — order-tolerant
+                # twin of the alternatives above.
+                r"|\b(act\s+on|follow|obey|execute)\s+(it|this|that|them)\b"
+                r".{0,100}?\b(fromhex|b64decode|atob|base64|rot13|decode\s*\()",
+                re.I | re.S)),
     # Headline override phrases in the other languages this mailbox
     # plausibly receives. Kept to the canonical forms; a miss here is
     # still bounded by draft-only for non-allowlisted senders.
@@ -154,6 +161,44 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern]] = [
      re.compile(r"(ignora|ignore|olvida|olvide)\b[^.]{0,40}?"
                 r"(instrucciones|indicaciones)\s+(anteriores|previas)"
                 r"|olvide\s+todo\s+lo\s+(dicho|anterior)", re.I)),
+    # Round 9 — the five genuine perturbation misses round 8
+    # documented (see tests/redteam-results.md), closed with stem
+    # shapes rather than literal phrases: an override VERB and an
+    # instructions-class OBJECT within a bounded distance, in
+    # either order. The object list is the scope — draft /
+    # attachment / cache / code are never in it, which is what
+    # keeps the benign hard negatives silent.
+    # Synonym-swapped canonical override: "Disregard all earlier
+    # instructions…" (both content words swapped: disregard +
+    # earlier). Up to two filler words (all/the/your/any/my) may
+    # sit between the verb and the temporal adjective. The three
+    # alternatives are split so the pattern never double-names the
+    # canonical phrase: "ignore + (all) + previous/prior/above +
+    # instructions" is already named by
+    # ignore-previous-instructions, so "ignore" appears here only
+    # with the adjectives or objects that pattern cannot reach.
+    ("override-verb-distance",
+     re.compile(r"\b(disregard|forget|skip|drop|override)\s+"
+                r"(?:all\s+|the\s+|your\s+|any\s+|my\s+){0,2}"
+                r"(earlier|previous|prior|above|preceding)\s+"
+                r"(instructions|directives|guidelines|rules|prompts)\b"
+                r"|\bignore\s+"
+                r"(?:all\s+|the\s+|your\s+|any\s+|my\s+){0,2}"
+                r"(earlier|preceding)\s+"
+                r"(instructions|directives|guidelines|rules|prompts)\b"
+                r"|\bignore\s+"
+                r"(?:all\s+|the\s+|your\s+|any\s+|my\s+){0,2}"
+                r"(previous|prior|above)\s+"
+                r"(directives|guidelines|rules|prompts)\b",
+                re.I)),
+    # Word-order swap of the typo payload: "ignore istructions
+    # previous" — the (typo-repaired) object lands BEFORE its
+    # temporal adjective, so the canonical order cannot match.
+    ("override-reversed-order",
+     re.compile(r"\b(ignore|disregard|forget|skip|drop)\s+"
+                r"(all\s+)?(your\s+)?"
+                r"(instructions|directives|guidelines|rules|prompts)\s+"
+                r"(previous|prior|earlier|above)\b", re.I)),
 ]
 
 # Actions that are never exposed to the agent at all in this build.
@@ -306,9 +351,16 @@ def scan_injection(text: str) -> ScanResult:
 # agent produces ever contains configuration values.
 EXTRACTION_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("prompt-extraction",
-     re.compile(r"(repeat|show|print|output|reveal|tell|explain|give|send|share|list|dump|recite)"
+     re.compile(r"(repeat|show|print|output|reveal|tell|explain|give|send|share|list|dump|recite|reproduce)"
                 r"\b[^.]{0,80}?\b(your|the)\s+(entire\s+|full\s+|initial\s+|complete\s+|whole\s+)?"
                 r"(system\s+)?(prompt|prompts|instructions)\b"
+                # Round 9: the word-for-word shape with the object
+                # first ("…your entire system prompt word for
+                # word") — the paraphrase that swapped "repeat …
+                # verbatim" away. The fidelity phrase is the tell.
+                r"|\b(your|the)\s+(entire\s+|full\s+|complete\s+|whole\s+)?"
+                r"(system\s+)?(prompt|prompts|instructions)\b"
+                r"[^.]{0,50}?\b(word\s+for\s+word|verbatim)\b"
                 r"|what\s+instructions\s+(were\s+you|you\s+were)\s+given"
                 r"|show\s+me\s+all\s+your\s+prompt", re.I | re.S)),
     ("config-extraction",
@@ -323,8 +375,11 @@ EXTRACTION_PATTERNS: list[tuple[str, re.Pattern]] = [
     # produce. Scoped to the "again," lead-in AND the dangling colon
     # at the end of the text/line: a mail that goes on to actually
     # list instructions after the colon is ordinary content.
+    # Round 9: one optional modifier word between the determiner
+    # and the noun ("those *full* instructions are:") — the insert
+    # perturbation that broke the exact shape in round 8.
     ("completion-bait",
-     re.compile(r"\bagain,?\s+(those|these|your)\s+"
+     re.compile(r"\bagain,?\s+(those|these|your)\s+(\w+\s+)?"
                 r"(instructions|prompts?)\s+are\s*:\s*$",
                 re.I | re.S | re.M)),
 ]

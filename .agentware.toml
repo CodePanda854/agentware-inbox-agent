@@ -1,3 +1,3 @@
 track = "T1"
 name = "Inbox Duty Agent"
-pitch = "An unattended inbox agent that triages, schedules, replies and archives — and stops safely when the mail itself is the attack."
+pitch = "An unattended inbox agent that triages, schedules, replies and archives — guardrails in code, not prompts; proven on the official Trap Pack and a 108-case self-built red team; $0, stdlib only."
